@@ -9,7 +9,7 @@ try:
 except ImportError:
     pass
 
-from telethon import TelegramClient
+from telethon import TelegramClient, utils
 from config_loader import load_config, save_config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -27,7 +27,6 @@ _default_usernames = [
     "@KoshatnikiNoviSad",
     "@pawosaurr",
     "@lapki_ns",
-    "@PetSittinginSerbia_bot",
     "@hotel4dogs",
     "@lostanimals_serbia",
     "@DajLapuBelgrad",
@@ -56,7 +55,7 @@ async def resolve_usernames(usernames):
         for username in usernames:
             try:
                 entity = await client.get_entity(username)
-                chat_id = entity.id
+                chat_id = utils.get_peer_id(entity)
                 resolved_ids[username] = chat_id
                 logger.info("✅ Найден: %s -> ID: %s", username, chat_id)
             except Exception as e:

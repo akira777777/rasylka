@@ -97,7 +97,8 @@ class BroadcastEngine:
                     continue
                 else:
                     self.logger.warning(
-                        "Временная ошибка Telegram (%s) для чата %s. Токен не меняем.", type(e).__name__, chat_id
+                        "Временная ошибка Telegram (%s) для чата %s: %s. Токен не меняем.",
+                        type(e).__name__, chat_id, e,
                     )
                     return False
 
