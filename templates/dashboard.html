@@ -5,56 +5,134 @@
     <title>⚙️ Менеджер рассылки Telegram Bot</title>
     <style>
         body { font-family: Arial, sans-serif; margin: 20px; background-color: #f4f7f9; }
-        .container { max-width: 800px; margin: auto; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
+        .container { max-width: 1200px; margin: auto; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
         h1 { color: #333; text-align: center; margin-bottom: 30px; }
         .status-box { padding: 15px; border-radius: 8px; margin-bottom: 20px; font-weight: bold; }
         .running { background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
         .stopped { background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb; }
-        button { padding: 10px 20px; margin-right: 10px; cursor: pointer; border: none; border-radius: 5px; transition: background-color 0.3s; }
-        #triggerBtn { background-color: #007bff; color: white; }
-        #triggerBtn:hover { background-color: #0056b3; }
-        input[type="text"], textarea, button { margin-top: 10px; padding: 8px; border: 1px solid #ccc; border-radius: 4px; width: calc(100% - 22px); box-sizing: border-box; }
+        button { padding: 10px 20px; margin-right: 10px; cursor: pointer; border: none; border-radius: 5px; transition: background-color 0.3s; font-size: 14px; }
+        .btn-primary { background-color: #007bff; color: white; }
+        .btn-primary:hover { background-color: #0056b3; }
+        .btn-success { background-color: #28a745; color: white; }
+        .btn-success:hover { background-color: #218838; }
+        .btn-danger { background-color: #dc3545; color: white; }
+        .btn-danger:hover { background-color: #c82333; }
+        .btn-secondary { background-color: #6c757d; color: white; }
+        .btn-secondary:hover { background-color: #5a6268; }
+        .btn-warning { background-color: #ffc107; color: #212529; }
+        .btn-warning:hover { background-color: #e0a800; }
+        .btn-disabled { background-color: #ccc; color: #666; cursor: not-allowed; }
+        input[type="text"], textarea, input[type="number"], button { margin-top: 10px; padding: 8px; border: 1px solid #ccc; border-radius: 4px; width: calc(100% - 22px); box-sizing: border-box; }
         .section { margin-bottom: 30px; padding-bottom: 15px; border-bottom: 1px solid #eee; }
+        .row { display: flex; gap: 15px; flex-wrap: wrap; }
+        .col { flex: 1; min-width: 250px; }
+        label { display: block; margin-top: 10px; font-weight: bold; font-size: 14px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+        th, td { padding: 8px; border: 1px solid #ddd; text-align: left; font-size: 14px; }
+        th { background-color: #f8f9fa; }
+        .badge { padding: 4px 8px; border-radius: 4px; font-size: 12px; font-weight: bold; }
+        .badge-ok { background-color: #d4edda; color: #155724; }
+        .badge-bad { background-color: #f8d7da; color: #721c24; }
+        #logsOutput { font-family: monospace; font-size: 12px; background: #f8f9fa; padding: 10px; border-radius: 4px; max-height: 300px; overflow-y: auto; white-space: pre-wrap; }
+        .alert { padding: 12px; border-radius: 4px; margin-bottom: 15px; display: none; }
+        .alert-success { background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
+        .alert-danger { background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb; }
     </style>
 </head>
 <body>
     <div class="container">
         <h1>⚙️ Управление Telegram Bot</h1>
 
-        <!-- Статус -->
-        <div id="botStatus" class="status-box stopped">Статус: Проверка...</div>
-        <p>Текущий PID: <span id="pidDisplay">-</span></p>
-        <button onclick="checkStatus()">Обновить статус</button>
+        <div id="alertSuccess" class="alert alert-success"></div>
+        <div id="alertDanger" class="alert alert-danger"></div>
 
-        <!-- Конфигурация -->
         <div class="section">
-            <h2>📋 Конфигурация</h2>
-            <pre id="configOutput"></pre>
-            <button onclick="loadConfigData()">Загрузить конфиг</button>
+            <h2>📊 Статус бота</h2>
+            <div id="botStatus" class="status-box stopped">Статус: Проверка...</div>
+            <div class="row">
+                <div class="col">
+                    <p><strong>PID:</strong> <span id="pidDisplay">-</span></p>
+                    <p><strong>Аккаунтов:</strong> <span id="accountsCount">-</span></p>
+                    <p><strong>Токенов:</strong> <span id="tokensCount">-</span></p>
+                </div>
+                <div class="col">
+                    <button onclick="checkStatus()">🔄 Обновить статус</button>
+                    <button id="btnStart" class="btn-success" onclick="startBroadcast()">▶️ Запустить рассылку</button>
+                    <button id="btnStop" class="btn-danger btn-disabled" onclick="stopBroadcast()">⏹ Остановить</button>
+                </div>
+            </div>
         </div>
 
-        <!-- Обновление токенов -->
         <div class="section">
-            <h2>🔑 Обновление Токенов</h2>
+            <h2>📋 Конфигурация</h2>
+            <div class="row">
+                <div class="col">
+                    <label for="mainMessage">Текст сообщения:</label>
+                    <textarea id="mainMessage" rows="3" placeholder="Введите текст рассылки"></textarea>
+                </div>
+                <div class="col">
+                    <label for="intervalHours">Интервал (часы):</label>
+                    <input type="number" id="intervalHours" value="3" step="0.5" min="0.1">
+                    <label for="mediaFilename">Медиа файл:</label>
+                    <input type="text" id="mediaFilename" value="sample_image.jpg" placeholder="Имя файла в content/">
+                    <label for="chatIds">Chat IDs (через запятую):</label>
+                    <textarea id="chatIds" rows="3" placeholder="-100123456789, -100987654321"></textarea>
+                    <button class="btn-secondary" onclick="saveConfig()">💾 Сохранить конфиг</button>
+                </div>
+            </div>
+            <div style="margin-top:15px;">
+                <label><input type="checkbox" id="stealthMode" checked> Stealth-режим (задержки между сообщениями)</label>
+                &nbsp;&nbsp;
+                <label for="pauseBetween">Пауза между сообщениями (сек):</label>
+                <input type="number" id="pauseBetween" value="1" step="0.5" min="0" style="width:80px;">
+            </div>
+            <div style="margin-top:15px;">
+                <pre id="configOutput" style="background:#f8f9fa;padding:10px;border-radius:4px;max-height:300px;overflow:auto;"></pre>
+                <button class="btn-secondary" onclick="loadConfigData()">Загрузить текущий конфиг</button>
+            </div>
+        </div>
+
+        <div class="section">
+            <h2>🔑 Токены</h2>
             <label for="mainToken">Главный токен:</label>
             <input type="text" id="mainToken" placeholder="ВАШ_ГЛАВНЫЙ_ТОКЕН"><br>
             <label for="backupTokens">Резервные токены (по одной на строку):</label><br>
             <textarea id="backupTokens" rows="4" placeholder="Токен1&#10;Токен2"></textarea><br>
-            <button onclick="updateTokens()">Сохранить токены</button>
+            <button class="btn-primary" onclick="updateTokens()">💾 Сохранить токены</button>
         </div>
 
-        <!-- Управление -->
         <div class="section">
-            <h2>🚀 Управление</h2>
-            <label for="messageContent">Текст сообщения:</label>
-            <textarea id="messageContent" rows="3" placeholder="Введите текст для рассылки"></textarea><br>
-            <button id="triggerBtn" onclick="triggerBroadcast()">▶️ Запустить рассылку</button>
+            <h2>👥 Аккаунты (Telethon сессии)</h2>
+            <table id="accountsTable">
+                <thead>
+                    <tr><th>Имя</th><th>Сессия</th><th>Статус</th><th>Отправлено/Лимит</th><th>Ошибок</th><th>Банов в чатах</th><th>Действие</th></tr>
+                </thead>
+                <tbody id="accountsBody"></tbody>
+            </table>
+            <div style="margin-top:10px;">
+                <button class="btn-secondary" onclick="loadAccounts()">🔄 Обновить аккаунты</button>
+                <button class="btn-warning" onclick="resetAllAccounts()">↺ Сбросить все аккаунты</button>
+            </div>
+        </div>
+
+        <div class="section">
+            <h2>📝 Логи (последние 50 строк)</h2>
+            <div id="logsOutput">Загрузка логов...</div>
+            <div style="margin-top:10px;">
+                <button class="btn-secondary" onclick="loadLogs()">🔄 Обновить логи</button>
+            </div>
         </div>
 
     </div>
 
     <script>
-        // --- Функции API (имитация вызовов Flask) ---
+        function showAlert(type, message) {
+            const el = type === 'success' ? document.getElementById('alertSuccess') : document.getElementById('alertDanger');
+            el.textContent = message;
+            el.style.display = 'block';
+            setTimeout(() => { el.style.display = 'none'; }, 5000);
+        }
+
         function callApi(endpoint, method = 'GET', body = null) {
             return fetch(`/api/${endpoint}`, {
                 method: method,
@@ -66,13 +144,30 @@
         async function checkStatus() {
             try {
                 const status = await callApi('status');
-                document.getElementById('botStatus').textContent = `Статус: ${status.isRunning ? '✅ РАБОТАЕТ' : '❌ ОСТАНОВЛЕН'}`;
-                document.getElementById('botStatus').className = status.isRunning ? 'status-box running' : 'status-box stopped';
+                const isRunning = status.isRunning;
+                document.getElementById('botStatus').textContent = `Статус: ${isRunning ? '✅ РАБОТАЕТ' : '❌ ОСТАНОВЛЕН'}`;
+                document.getElementById('botStatus').className = isRunning ? 'status-box running' : 'status-box stopped';
                 document.getElementById('pidDisplay').textContent = status.pid || '-';
+                document.getElementById('accountsCount').textContent = status.accountsCount || '-';
+                document.getElementById('tokensCount').textContent = status.availableTokensCount || '-';
 
+                const btnStart = document.getElementById('btnStart');
+                const btnStop = document.getElementById('btnStop');
+                if (isRunning) {
+                    btnStart.classList.add('btn-disabled');
+                    btnStart.disabled = true;
+                    btnStop.classList.remove('btn-disabled');
+                    btnStop.disabled = false;
+                } else {
+                    btnStart.classList.remove('btn-disabled');
+                    btnStart.disabled = false;
+                    btnStop.classList.add('btn-disabled');
+                    btnStop.disabled = true;
+                }
             } catch (error) {
                 console.error("Ошибка при получении статуса:", error);
                 document.getElementById('botStatus').textContent = "Статус: Не удалось связаться с API.";
+                showAlert('danger', "Ошибка при получении статуса");
             }
         }
 
@@ -80,54 +175,198 @@
             try {
                 const config = await callApi('config');
                 document.getElementById('configOutput').textContent = JSON.stringify(config, null, 2);
+                document.getElementById('mainMessage').value = config.main_message || '';
+                document.getElementById('intervalHours').value = config.interval_hours || 3;
+                document.getElementById('mediaFilename').value = config.media_filename || '';
+                document.getElementById('chatIds').value = Array.isArray(config.chat_ids) ? config.chat_ids.join(', ') : '';
+                document.getElementById('stealthMode').checked = config.stealth_mode !== false;
+                document.getElementById('pauseBetween').value = config.pause_between_messages || 1;
             } catch (error) {
                 console.error("Ошибка при загрузке конфига:", error);
-                document.getElementById('configOutput').textContent = "Не удалось загрузить конфигурацию.";
+                showAlert('danger', "Не удалось загрузить конфигурацию");
+            }
+        }
+
+        async function saveConfig() {
+            const config = {
+                main_message: document.getElementById('mainMessage').value,
+                interval_hours: parseFloat(document.getElementById('intervalHours').value) || 3,
+                media_filename: document.getElementById('mediaFilename').value || null,
+                chat_ids: document.getElementById('chatIds').value.split(',').map(x => parseInt(x.trim())).filter(x => !isNaN(x)),
+                stealth_mode: document.getElementById('stealthMode').checked,
+                pause_between_messages: parseFloat(document.getElementById('pauseBetween').value) || 1,
+            };
+            try {
+                const response = await fetch('/api/config', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(config)
+                });
+                const result = await response.json();
+                if (response.ok) {
+                    showAlert('success', result.message);
+                } else {
+                    showAlert('danger', result.error || 'Ошибка сохранения');
+                }
+            } catch (error) {
+                console.error("Ошибка сохранения конфига:", error);
+                showAlert('danger', "Ошибка сохранения конфигурации");
             }
         }
 
         async function updateTokens() {
             const mainToken = document.getElementById('mainToken').value;
             const backupTokensText = document.getElementById('backupTokens').value;
-            
             try {
                 const response = await fetch('/api/update_tokens', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ mainToken, backupTokens: backupTokensText.split('\n').filter(l => l.trim() !== '') })
+                    body: JSON.stringify({ mainToken, backupTokens: backupTokensText.split('\\n').filter(l => l.trim() !== '') })
                 });
                 const result = await response.json();
-                alert("Успех: " + result.message);
+                if (response.ok) {
+                    showAlert('success', result.message);
+                } else {
+                    showAlert('danger', result.error || 'Ошибка сохранения токенов');
+                }
             } catch (error) {
                 console.error("Ошибка при обновлении токенов:", error);
-                alert("Ошибка обновления: Проверьте консоль.");
+                showAlert('danger', "Ошибка обновления токенов");
             }
         }
 
-        async function triggerBroadcast() {
-             const message = document.getElementById('messageContent').value;
-             if (!message) {
-                 alert("Пожалуйста, введите сообщение для рассылки.");
-                 return;
-             }
-             try {
-                const response = await fetch('/api/trigger_broadcast', {
+        async function startBroadcast() {
+            const message = document.getElementById('mainMessage').value;
+            if (!message) {
+                showAlert('danger', "Пожалуйста, введите текст сообщения для рассылки.");
+                return;
+            }
+            try {
+                const response = await fetch('/api/broadcast/start', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ message })
+                    body: JSON.stringify({
+                        message: message,
+                        media_path: './content/',
+                        media_filename: document.getElementById('mediaFilename').value || null,
+                        interval_hours: parseFloat(document.getElementById('intervalHours').value) || 3,
+                        stealth_mode: document.getElementById('stealthMode').checked,
+                        pause_between_messages: parseFloat(document.getElementById('pauseBetween').value) || 1,
+                    })
                 });
                 const result = await response.json();
-                alert("Успех: " + result.message);
-             } catch (error) {
-                 console.error("Ошибка при запуске рассылки:", error);
-                 alert("Ошибка запуска рассылки: Проверьте логи бота.");
-             }
+                if (response.ok) {
+                    showAlert('success', result.message);
+                    checkStatus();
+                } else {
+                    showAlert('danger', result.error || 'Ошибка запуска');
+                }
+            } catch (error) {
+                console.error("Ошибка при запуске рассылки:", error);
+                showAlert('danger', "Ошибка запуска рассылки");
+            }
         }
 
-        // Инициализация при загрузке страницы
+        async function stopBroadcast() {
+            try {
+                const response = await fetch('/api/broadcast/stop', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'}
+                });
+                const result = await response.json();
+                if (response.ok) {
+                    showAlert('success', result.message);
+                    checkStatus();
+                } else {
+                    showAlert('danger', result.error || 'Ошибка остановки');
+                }
+            } catch (error) {
+                console.error("Ошибка при остановке рассылки:", error);
+                showAlert('danger', "Ошибка остановки рассылки");
+            }
+        }
+
+        async function loadAccounts() {
+            try {
+                const data = await callApi('accounts');
+                const tbody = document.getElementById('accountsBody');
+                tbody.innerHTML = '';
+                (data.accounts || []).forEach(acc => {
+                    const tr = document.createElement('tr');
+                    const activeClass = acc.is_active ? 'badge-ok' : 'badge-bad';
+                    const activeText = acc.is_active ? 'Активно' : 'Заблокировано';
+                    tr.innerHTML = `
+                        <td>${acc.name}</td>
+                        <td>${acc.session}</td>
+                        <td><span class="badge ${activeClass}">${activeText}</span></td>
+                        <td>${acc.daily_sent}/${acc.daily_limit}</td>
+                        <td>${acc.failure_count}</td>
+                        <td>${acc.banned_chats_count}</td>
+                        <td><button class="btn-secondary" style="padding:4px 8px;" onclick="resetAccount('${acc.session}')">Сброс</button></td>
+                    `;
+                    tbody.appendChild(tr);
+                });
+            } catch (error) {
+                console.error("Ошибка загрузки аккаунтов:", error);
+                showAlert('danger', "Не удалось загрузить аккаунты");
+            }
+        }
+
+        async function resetAccount(sessionName) {
+            try {
+                const response = await fetch('/api/accounts/reset', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ session_name: sessionName })
+                });
+                const result = await response.json();
+                if (response.ok) {
+                    showAlert('success', result.message);
+                    loadAccounts();
+                    checkStatus();
+                } else {
+                    showAlert('danger', result.error || 'Ошибка сброса');
+                }
+            } catch (error) {
+                showAlert('danger', "Ошибка сброса аккаунта");
+            }
+        }
+
+        async function resetAllAccounts() {
+            if (!confirm("Сбросить все аккаунты в активное состояние?")) return;
+            try {
+                const response = await fetch('/api/accounts/reset', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'}
+                });
+                const result = await response.json();
+                if (response.ok) {
+                    showAlert('success', result.message);
+                    loadAccounts();
+                    checkStatus();
+                } else {
+                    showAlert('danger', result.error || 'Ошибка сброса');
+                }
+            } catch (error) {
+                showAlert('danger', "Ошибка сброса аккаунтов");
+            }
+        }
+
+        async function loadLogs() {
+            try {
+                const data = await callApi('logs?lines=50');
+                document.getElementById('logsOutput').textContent = (data.logs || []).join('');
+            } catch (error) {
+                console.error("Ошибка загрузки логов:", error);
+                document.getElementById('logsOutput').textContent = "Не удалось загрузить логи.";
+            }
+        }
+
         window.onload = () => {
-            checkStatus(); 
+            checkStatus();
             loadConfigData();
+            loadAccounts();
+            loadLogs();
         };
     </script>
 </body>

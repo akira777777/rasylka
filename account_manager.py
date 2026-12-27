@@ -7,6 +7,8 @@ from typing import Optional
 
 from telethon import TelegramClient
 
+from config_loader import load_config
+
 
 class TelegramAccount:
     """Один клиентский аккаунт Telegram с сессией и отслеживанием состояния."""
@@ -154,6 +156,13 @@ class AccountPool:
         ]
 
     def discover_sessions(self, pattern="*.session"):
+        # Читаем дневной лимит из антибан-конфига
+        try:
+            config = load_config()
+            daily_limit = int(config.get("anti_ban", {}).get("daily_limit_per_account", 30))
+        except Exception:
+            daily_limit = 30
+
         session_files = list(Path(self.sessions_dir).glob(pattern))
         for sf in session_files:
             session_name = sf.stem
@@ -161,8 +170,9 @@ class AccountPool:
                 session_name=session_name,
                 session_file=str(sf),
                 name=session_name,
+                daily_limit=daily_limit,
             )
-        self.logger.info("Найдено сессий: %d", len(session_files))
+        self.logger.info("Найдено сессий: %d (дневной лимит/аккаунт: %d)", len(session_files), daily_limit)
 
     def _load_state(self):
         try:
