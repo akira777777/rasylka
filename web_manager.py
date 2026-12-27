@@ -1,8 +1,10 @@
+import hmac
 import json
 import logging
 import os
 import subprocess
 import sys
+from functools import wraps
 
 from flask import Flask, render_template, request, jsonify
 
@@ -13,6 +15,23 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger("web_manager")
 
 app = Flask(__name__)
+
+
+def require_auth(f):
+    """Защита API-эндпоинтов через WEB_ADMIN_TOKEN (если задан в окружении)."""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        expected = os.getenv("WEB_ADMIN_TOKEN", "").strip()
+        if not expected:
+            return f(*args, **kwargs)
+        provided = (
+            request.headers.get("X-API-Key", "").strip()
+            or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        )
+        if not provided or not hmac.compare_digest(provided, expected):
+            return jsonify({"error": "Unauthorized"}), 401
+        return f(*args, **kwargs)
+    return decorated
 
 
 def get_bot_status():
@@ -51,6 +70,7 @@ def index():
 
 
 @app.route("/api/status", methods=["GET"])
+@require_auth
 def get_status():
     """Returns current bot status (running, token count, etc.)."""
     try:
@@ -61,6 +81,7 @@ def get_status():
 
 
 @app.route("/api/config", methods=["GET"])
+@require_auth
 def get_config():
     """Returns current configuration (tokens masked)."""
     try:
@@ -75,6 +96,7 @@ def get_config():
 
 
 @app.route("/api/update_tokens", methods=["POST"])
+@require_auth
 def update_tokens():
     """Сохраняет токены в bot_token.txt, backup_tokens.txt и config.json."""
     data = request.get_json(silent=True) or {}
@@ -105,6 +127,7 @@ def update_tokens():
 
 
 @app.route("/api/trigger_broadcast", methods=["POST"])
+@require_auth
 def trigger_broadcast():
     """
     Ручной запуск рассылки.
@@ -125,5 +148,8 @@ def trigger_broadcast():
 
 
 if __name__ == "__main__":
-    print("Starting Web Manager...")
-    app.run(host="0.0.0.0", port=8080, debug=True)
+    host = os.getenv("WEB_HOST", "127.0.0.1")
+    port = int(os.getenv("WEB_PORT", "8080"))
+    debug = os.getenv("WEB_DEBUG", "").strip() == "1"
+    print(f"Starting Web Manager on http://{host}:{port} ...")
+    app.run(host=host, port=port, debug=debug)

@@ -1,16 +1,23 @@
 import asyncio
+import json
 import os
 import logging
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 from telethon import TelegramClient
-from telethon.tl.types import Chat
+from config_loader import load_config, save_config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("resolver_agent")
 
 # API_ID и API_HASH берутся из переменных окружения (не коммитим в код!)
-API_ID = int(os.getenv("TELETHON_API_ID", "0") or "0")
-API_HASH = os.getenv("TELETHON_API_HASH", "")
+API_ID = int(os.getenv("API_ID") or os.getenv("TELETHON_API_ID") or "0")
+API_HASH = os.getenv("API_HASH") or os.getenv("TELETHON_API_HASH") or ""
 
 # Список юзернеймов для поиска (можно дополнить через переменную окружения TELETHON_USERNAMES)
 _default_usernames = [
@@ -64,6 +71,26 @@ async def resolve_usernames(usernames):
     return resolved_ids
 
 
+def save_resolved_ids_to_config(resolved_ids, config_path="config.json"):
+    """Добавляет найденные числовые ID в config.json без дубликатов."""
+    if not resolved_ids:
+        return 0
+
+    config = load_config(config_path)
+    existing = set(str(x) for x in config.get("chat_ids", []))
+    added = 0
+    for chat_id in resolved_ids.values():
+        s_id = str(chat_id)
+        if s_id not in existing:
+            config.setdefault("chat_ids", []).append(chat_id)
+            existing.add(s_id)
+            added += 1
+
+    if added > 0:
+        save_config(config, config_path)
+    return added
+
+
 async def main():
     results = await resolve_usernames(USERNAMES)
 
@@ -73,6 +100,12 @@ async def main():
     for username, chat_id in results.items():
         print(f"  {username}: {chat_id}")
     print("=======================================")
+
+    added = save_resolved_ids_to_config(results)
+    if added:
+        logger.info("Добавлено %d новых ID в config.json.", added)
+    elif results:
+        logger.info("Все найденные ID уже присутствуют в config.json.")
 
 
 if __name__ == "__main__":
