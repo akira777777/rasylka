@@ -1,0 +1,52 @@
+=========================================================
+QUICK START (5 minutes)
+=========================================================
+
+1. OPEN TELEGRAM AND FIND @BotFather:
+   In chat write: /start newbot
+   Bot will propose to create a new bot.
+   It gives token like:
+     1234567890:AAGfTcVXjRnZkqPwLmNpOaBxYzCvDgEhI
+
+2. PASTE TOKEN INTO FILE bot_token.txt:
+   Open file in any editor (Notepad, VS Code).
+   Find line with comment and replace with your token.
+
+3. GET GROUP IDS FROM BOT @getmyidbot:
+   In chat select button "Get User Info" -> select group.
+   Copy ID (starts with digit, e.g.: -100123456789).
+
+4. REPLACE EXAMPLES WITH REAL ONES IN config.json:
+   Open file and find section chat_ids.
+   Replace examples with real IDs without spaces and # symbol.
+
+5. ADD MEDIA FILE TO content/ (optional):
+   Just drop any image or PDF there.
+   Or leave as is - bot will send test placeholder.
+
+6. RUN THE BOT:
+   python main.py
+
+=========================================================
+WHAT WILL BOT CREATE (every 3 hours):
+=========================================================
+   - Will send media file to all chats in list.
+   - Messages will have text and send time.
+   - Console will show status of each broadcast.
+
+=========================================================
+EXAMPLES FOR config.json:
+=========================================================
+{
+    "interval_hours": 3,                    // Interval in hours
+    "chat_ids": [                          // List of groups (replace!)
+        "-100123456789",                   // <- ID without spaces and #
+        "-100987654321"                    // <- Can have several
+    ],
+    "opt_in_required": true,                // Require subscription?
+    "media_path": "./content/",
+    "from_name": "Your Bot"
+}
+=========================================================
+Ready! Run: python main.py
+=========================================================

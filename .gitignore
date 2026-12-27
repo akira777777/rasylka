@@ -1,0 +1,28 @@
+# Секреты и токены (никогда не коммитить!)
+bot_token.txt
+backup_tokens.txt
+config.json
+tg_session.session
+tg_session.session-journal
+
+# Логи
+*.log
+__pycache__/
+*.pyc
+*.pyo
+
+# Виртуальное окружение
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ОС
+Thumbs.db
+.DS_Store
+nul
