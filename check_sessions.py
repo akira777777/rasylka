@@ -53,11 +53,11 @@ async def check_session(session_path: Path, api_id: int, api_hash: str):
 
 async def main():
     load_env_file()
-    api_id = int(os.getenv("TELETHON_API_ID", "0") or "0")
-    api_hash = os.getenv("TELETHON_API_HASH", "") or ""
+    api_id = int(os.getenv("TELETHON_API_ID") or os.getenv("API_ID", "0") or "0")
+    api_hash = os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH", "") or ""
 
     if not api_id or not api_hash:
-        logger.error("Укажи TELETHON_API_ID и TELETHON_API_HASH в .env!")
+        logger.error("Укажи TELETHON_API_ID/TELETHON_API_HASH или API_ID/API_HASH в .env!")
         return
 
     sessions = list(Path(".").glob("*.session"))
