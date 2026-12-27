@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Telegram Broadcast Bot — модульная система с режимом Stealth.
-Отправляет сообщения (и медиа) в несколько чатов с защитой от банов.
+Telegram Broadcast Bot v4.0 — мультиаккаунтная система на Telethon (.session файлы).
+Отправляет сообщения и медиа в несколько чатов с защитой от банов и ротацией аккаунтов.
 
 Запуск: python main.py
 """
@@ -9,13 +9,13 @@ Telegram Broadcast Bot — модульная система с режимом S
 import asyncio
 import logging
 import os
+import random
 import signal
 import sys
 from pathlib import Path
 
 
 def load_env_file(path=".env"):
-    """Простая загрузка переменных из .env (если файл есть)."""
     if not os.path.exists(path):
         return
     try:
@@ -30,18 +30,16 @@ def load_env_file(path=".env"):
         logging.warning("Не удалось загрузить .env: %s", e)
 
 
-# Загружаем .env до импорта остальных модулей, чтобы токены брались из окружения
 load_env_file()
 
 from config_loader import load_config, setup_logging  # noqa: E402
-from token_manager import token_manager as tm  # noqa: E402
+from account_manager import account_pool  # noqa: E402
 from broadcast_engine import BroadcastEngine  # noqa: E402
 
-# Останавливаемся, если критичных зависимостей нет
 try:
-    from telegram import Bot  # noqa: F401
+    from telethon import TelegramClient  # noqa: F401
 except ImportError as exc:
-    print(f"Критическая ошибка: не установлен python-telegram-bot ({exc})")
+    print(f"Критическая ошибка: не установлен telethon ({exc})")
     sys.exit(1)
 
 
@@ -73,21 +71,39 @@ def handle_signal():
     STOP_EVENT.set()
 
 
+def load_sessions_into_pool(config):
+    """Загружает .session файлы в пул аккаунтов."""
+    sessions_dir = config.get("sessions_dir", ".")
+    session_pattern = config.get("session_pattern", "*.session")
+
+    # Авто-поиск всех .session в папке
+    account_pool.discover_sessions(pattern=session_pattern)
+
+    # Явные аккаунты из конфига
+    for acc in config.get("accounts", []):
+        session_name = acc.get("session_name", "").strip()
+        session_file = acc.get("session_file", "").strip()
+        name = acc.get("name", session_name)
+        daily_limit = int(acc.get("daily_limit", 30))
+        if session_name and session_file:
+            account_pool.add_account(session_name, session_file, name=name, daily_limit=daily_limit)
+
+    logger.info("В пул загружено аккаунтов: %d", len(account_pool.accounts))
+
+
 async def main_async():
     logger.info("=" * 50)
-    logger.info("Запуск Telegram Broadcast Bot v2.0 (Усиленная защита)")
+    logger.info("Запуск Telegram Broadcast Bot v4.0 (Multi-Account Telethon)")
     logger.info("=" * 50)
 
     pid = os.getpid()
     write_pid(pid)
 
-    # Регистрация сигналов для корректного завершения
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, handle_signal)
         except NotImplementedError:
-            # Windows не всегда поддерживает add_signal_handler
             pass
 
     try:
@@ -95,9 +111,14 @@ async def main_async():
         if not config:
             raise RuntimeError("Не удалось загрузить конфигурацию!")
 
+        load_sessions_into_pool(config)
+        if len(account_pool.accounts) == 0:
+            logger.error("Нет ни одного аккаунта (.session) для рассылки!")
+            return
+
         chat_ids = config.get("chat_ids", [])
         if not chat_ids:
-            logger.warning("В конфигурации нет chat_ids — ничего не отправлять. Добавьте ID в config.json.")
+            logger.warning("В конфигурации нет chat_ids — ничего не отправлять.")
             return
 
         message = config.get("main_message", "Привет!")
@@ -105,18 +126,17 @@ async def main_async():
         media_filename = config.get("media_filename", None)
         interval_hours = float(config.get("interval_hours", 3))
 
-        # failure_states берём из token_manager (персистентное состояние)
-        failure_states = dict(tm.failure_states)
-        engine = BroadcastEngine(tm, config, chat_ids, failure_states)
+        engine = BroadcastEngine(config, chat_ids)
 
         logger.info(
-            "Конфигурация загружена: чаты=%d, интервал=%.1f ч, stealth=%s, медиа=%s",
+            "Конфигурация: чаты=%d, интервал=%.1f ч, stealth=%s, аккаунты=%d, медиа=%s",
             len(chat_ids), interval_hours, config.get("stealth_mode", False),
-            media_filename or "нет",
+            len(account_pool.accounts), media_filename or "нет",
         )
 
         while not STOP_EVENT.is_set():
-            logger.info("Начинаем цикл рассылки (%d чатов)...", len(chat_ids))
+            logger.info("Начинаем цикл рассылки (%d чатов, %d аккаунтов)...",
+                        len(chat_ids), len(account_pool.accounts))
             results = await engine.broadcast_all(
                 message,
                 media_path=media_path,
@@ -126,19 +146,22 @@ async def main_async():
             ok_count = sum(1 for v in results.values() if v)
             logger.info("Цикл завершён: успешно %d из %d.", ok_count, len(chat_ids))
 
+            for s in account_pool.get_stats():
+                logger.debug(
+                    "Аккаунт %s: активен=%s, отправлено=%d/%d, ошибок=%d",
+                    s["name"], s["is_active"], s["daily_sent"], s["daily_limit"], s["failure_count"],
+                )
+
             if STOP_EVENT.is_set():
                 break
 
-            # Ждём следующий цикл с учетом stealth-вариации
             wait_seconds = interval_hours * 3600
             if config.get("stealth_mode"):
-                import random
-                jitter = random.randint(-60, 300)  # ±1–5 минут
+                jitter = random.randint(-60, 300)
                 wait_seconds = max(60, wait_seconds + jitter)
 
             logger.info("Следующая рассылка через %.1f минут...", wait_seconds / 60)
 
-            # Спим небольшими порциями, чтобы корректно реагировать на SIGINT/SIGTERM
             slept = 0
             step = 5
             while slept < wait_seconds and not STOP_EVENT.is_set():
@@ -150,6 +173,10 @@ async def main_async():
     except Exception as e:
         logger.exception("Критическая ошибка при запуске бота: %s", e)
     finally:
+        try:
+            await engine.disconnect_all()
+        except Exception:
+            pass
         remove_pid()
         logger.info("PID-файл очищен. Бот остановлен.")
 

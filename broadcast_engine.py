@@ -1,124 +1,142 @@
 import asyncio
 import logging
-import os
+import random
 from pathlib import Path
+from typing import Optional
 
-from telegram import Bot
-from telegram.error import RetryAfter, TelegramError
+from telethon import TelegramClient
+from telethon.errors import FloodWaitError, ChatWriteForbiddenError, RPCError
+
+from account_manager import account_pool, TelegramAccount
 
 
 class BroadcastEngine:
-    """Осуществляет отправки сообщений в Telegram с режимом Stealth и ротацией токенов."""
+    """Отправляет сообщения в Telegram через пул клиентских сессий (Telethon)."""
 
-    def __init__(self, token_manager, config, chat_ids, initial_failure_states=None):
-        self.tm = token_manager
+    def __init__(self, config, chat_ids):
         self.config = config
         self.chat_ids = list(chat_ids)
-        self.failure_states = initial_failure_states if initial_failure_states is not None else {}
-        self.bots = {}  # token -> Bot instance (кэш, чтобы не пересоздавать)
+        self.clients: dict[str, TelegramClient] = {}
         self.logger = logging.getLogger(__name__)
-        self.logger.info("Движок рассылки инициализирован для %d чатов.", len(self.chat_ids))
+        self.logger.info(
+            "Движок рассылки инициализирован для %d чатов, пул аккаунтов: %d",
+            len(self.chat_ids), len(account_pool.accounts),
+        )
 
-    def _get_bot(self, token):
-        """Возвращает (создавая при необходимости) объект Bot для данного токена."""
-        if token not in self.bots:
-            self.bots[token] = Bot(token=token)
-            self.logger.debug("Создан новый экземпляр Bot для токена %s...", token[:8])
-        return self.bots[token]
+    async def _get_client(self, acc: TelegramAccount) -> TelegramClient:
+        """Возвращает подключённый клиент Telethon для аккаунта."""
+        if acc.client is None or not acc._connected:
+            await acc.connect()
+        return acc.client
 
-    async def send_with_stealth(self, chat_id, message, media_path=None, media_filename=None):
+    async def send_with_account_rotation(self, chat_id: int, message: str,
+                                         media_path=None, media_filename=None) -> bool:
         """
-        Отправляет сообщение (или медиа + подпись) в чат с stealth-паузой и ротацией токена
-        при получении блокировки (403) или лимита запросов (429).
+        Отправляет сообщение в чат с ротацией аккаунтов при ошибках.
         """
         max_retries = int(self.config.get("max_retries", 3))
         attempt = 0
+        tried_accounts: set[str] = set()
 
         while attempt < max_retries:
             attempt += 1
 
-            # 1. Получаем текущий активный токен и следующий индекс для этого чата
-            current_token, next_index = self.tm.get_token_for_chat(chat_id, self.failure_states)
-
-            if not current_token:
-                self.logger.error("Невозможно отправить в %s: все токены исчерпаны.", chat_id)
+            acc: Optional[TelegramAccount] = account_pool.get_available_account(exclude_chat_id=chat_id)
+            if not acc:
+                self.logger.error("Нет доступных аккаунтов для отправки в чат %s", chat_id)
                 return False
 
-            # 2. Получаем бота для этого токена
-            try:
-                bot = self._get_bot(current_token)
-            except Exception as e:
-                self.logger.error("Ошибка создания бота для чата %s: %s", chat_id, e)
-                return False
+            if acc.session_name in tried_accounts:
+                break
+            tried_accounts.add(acc.session_name)
 
-            # 3. Stealth-пауза перед отправкой
             if self.config.get("stealth_mode"):
                 pause = float(self.config.get("pause_between_messages", 1.0))
-                self.logger.debug("Stealth-пауза %.1f сек перед отправкой в %s", pause, chat_id)
-                await asyncio.sleep(pause)
+                jitter = random.uniform(0, pause)
+                await asyncio.sleep(pause + jitter)
 
-            # 4. Пытаемся отправить
             try:
+                client = await self._get_client(acc)
                 if media_path and media_filename:
                     file_path = Path(media_path) / media_filename
                     if file_path.exists():
-                        with open(file_path, "rb") as photo:
-                            await bot.send_photo(chat_id=chat_id, photo=photo, caption=message)
+                        await client.send_file(chat_id, file_path, caption=message)
                     else:
-                        self.logger.warning("Медиафайл %s не найден, отправляю только текст.", file_path)
-                        await bot.send_message(chat_id=chat_id, text=message)
+                        await client.send_message(chat_id, message)
                 else:
-                    await bot.send_message(chat_id=chat_id, text=message)
+                    await client.send_message(chat_id, message)
 
-                self.logger.info("Сообщение успешно отправлено в чат %s", chat_id)
-                # Успех — сохраняем текущий индекс (токен рабочий)
-                self.tm.save_failure_state(chat_id, next_index - 1)
+                self.logger.info("Сообщение отправлено в чат %s через %s", chat_id, acc.name)
+                account_pool.mark_success(acc.session_name)
                 return True
 
-            except RetryAfter as e:
-                # 429 FloodControl — нужно подождать e.retry_after секунд
-                wait = getattr(e, "retry_after", 60)
-                self.logger.warning(
-                    "FloodLimit (429) для чата %s. Ждём %d сек перед повторной попыткой (%d/%d)...",
-                    chat_id, wait, attempt, max_retries,
-                )
-                await asyncio.sleep(wait)
-                # Rotate token after flood limit
-                self.tm.save_failure_state(chat_id, next_index)
+            except ChatWriteForbiddenError as e:
+                self.logger.warning("Аккаунт %s не может писать в чат %s (бан). Ротация...", acc.name, chat_id)
+                account_pool.mark_failed(acc.session_name, error_code=403, chat_id=chat_id)
                 continue
 
-            except TelegramError as e:
-                is_block = getattr(e, "error_code", None) in (403, 429)
-                if is_block:
-                    self.logger.warning(
-                        "API-блокировка (%s) для чата %s. Ротация токена...", e.error_code, chat_id
-                    )
-                    self.tm.save_failure_state(chat_id, next_index)
-                    continue
-                else:
-                    self.logger.warning(
-                        "Временная ошибка Telegram (%s) для чата %s: %s. Токен не меняем.",
-                        type(e).__name__, chat_id, e,
-                    )
-                    return False
+            except FloodWaitError as e:
+                wait = getattr(e, "seconds", 60)
+                self.logger.warning("FloodWait для %s: ждём %d сек (%d/%d)...", acc.name, wait, attempt, max_retries)
+                account_pool.mark_failed(acc.session_name, error_code=429)
+                await asyncio.sleep(min(wait, 60))
+                continue
 
-            except Exception as e:
-                self.logger.error("Неожиданная ошибка при отправке в %s: %s", chat_id, e)
+            except RPCError as e:
+                error_code = getattr(e, "code", None)
+                if error_code in (403, 429):
+                    self.logger.warning("RPC ошибка %d для %s в чате %s. Ротация...", error_code, acc.name, chat_id)
+                    account_pool.mark_failed(acc.session_name, error_code=error_code, chat_id=chat_id)
+                    continue
+                self.logger.warning("Временная ошибка Telethon (%s) для чата %s через %s: %s",
+                                    type(e).__name__, chat_id, acc.name, e)
+                account_pool.mark_failed(acc.session_name, error_code=error_code)
                 return False
 
-        self.logger.error("Все %d попыток отправки в %s исчерпаны.", max_retries, chat_id)
+            except Exception as e:
+                self.logger.error("Неожиданная ошибка при отправке в %s через %s: %s", chat_id, acc.name, e)
+                account_pool.mark_failed(acc.session_name)
+                return False
+
+        self.logger.error("Все попытки отправки в %s исчерпаны (попробовано аккаунтов: %d).",
+                          chat_id, len(tried_accounts))
         return False
 
-    async def broadcast_all(self, message, media_path=None, media_filename=None):
-        """Последовательная рассылка во все чаты с stealth-задержками между ними."""
+    async def broadcast_all(self, message: str, media_path=None, media_filename=None):
         results = {}
-        for chat_id in self.chat_ids:
-            success = await self.send_with_stealth(
-                chat_id, message, media_path=media_path, media_filename=media_filename
-            )
-            results[chat_id] = success
-            # Небольшая пауза между чатами (stealth)
-            if self.config.get("stealth_mode"):
-                pause = float(self.config.get("pause_between_messages", 1.0))
-                await asyncio.sleep(pause)
+        max_concurrent = int(self.config.get("max_concurrent", 1))
+
+        if max_concurrent > 1:
+            semaphore = asyncio.Semaphore(max_concurrent)
+
+            async def bounded_send(chat_id):
+                async with semaphore:
+                    success = await self.send_with_account_rotation(
+                        chat_id, message, media_path=media_path, media_filename=media_filename
+                    )
+                    if self.config.get("stealth_mode"):
+                        pause = float(self.config.get("pause_between_messages", 1.0))
+                        await asyncio.sleep(pause)
+                    return chat_id, success
+
+            tasks = [bounded_send(cid) for cid in self.chat_ids]
+            for coro in asyncio.as_completed(tasks):
+                chat_id, success = await coro
+                results[chat_id] = success
+        else:
+            for chat_id in self.chat_ids:
+                success = await self.send_with_account_rotation(
+                    chat_id, message, media_path=media_path, media_filename=media_filename
+                )
+                results[chat_id] = success
+                if self.config.get("stealth_mode"):
+                    pause = float(self.config.get("pause_between_messages", 1.0))
+                    await asyncio.sleep(pause)
+
+        ok_count = sum(1 for v in results.values() if v)
+        self.logger.info("Цикл рассылки завершён: успешно %d из %d.", ok_count, len(self.chat_ids))
         return results
+
+    async def disconnect_all(self):
+        for acc in account_pool.accounts:
+            await acc.disconnect()
