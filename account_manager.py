@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -90,7 +91,13 @@ class TelegramAccount:
             self._client_loop = None
         if self._connected and self.client:
             is_conn_fn = getattr(self.client, "is_connected", None)
-            if not callable(is_conn_fn) or is_conn_fn():
+            if not callable(is_conn_fn) or inspect.iscoroutinefunction(is_conn_fn):
+                return self.client
+            conn_val = is_conn_fn()
+            if inspect.iscoroutine(conn_val):
+                conn_val.close()
+                return self.client
+            if conn_val:
                 return self.client
             logger.warning("Сессия %s потеряла соединение — переподключаем", self.session_name)
             self._connected = False
@@ -118,7 +125,10 @@ class TelegramAccount:
             await self.client.connect()
             is_auth_fn = getattr(self.client, "is_user_authorized", None)
             if callable(is_auth_fn) and not await is_auth_fn():
-                raise UnauthorizedError(request=None)
+                raise UnauthorizedError(
+                    request=None,
+                    message=f"Сессия {self.session_name} не авторизована",
+                )
         except (Exception, asyncio.CancelledError):
             try:
                 await self.disconnect()

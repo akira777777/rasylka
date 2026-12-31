@@ -32,12 +32,12 @@ except ImportError:
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
-# Файлы для мониторинга
+# Файлы для мониторинга (относительные имена по умолчанию; в main() привязываются к SCRIPT_DIR)
 MAIN_SCRIPT = "main.py"
-LOG_FILE = str(SCRIPT_DIR / "bot_watchdog.log")
+LOG_FILE = "bot_watchdog.log"
 MAIN_LOG_FILE = "broadcast_bot.log"
-PID_FILE = str(SCRIPT_DIR / "bot_running.pid")
-HALT_FILE = str(SCRIPT_DIR / "HALT")
+PID_FILE = "bot_running.pid"
+HALT_FILE = "HALT"
 
 MAX_RESTARTS_PER_WINDOW = 5
 RESTART_WINDOW_SECONDS = 900
@@ -196,6 +196,13 @@ def analyze_last_run(log_path):
 
 
 def main():
+    global LOG_FILE, PID_FILE, HALT_FILE
+    if not os.path.isabs(LOG_FILE):
+        LOG_FILE = str(SCRIPT_DIR / LOG_FILE)
+    if not os.path.isabs(PID_FILE):
+        PID_FILE = str(SCRIPT_DIR / PID_FILE)
+    if not os.path.isabs(HALT_FILE):
+        HALT_FILE = str(SCRIPT_DIR / HALT_FILE)
     log("🛡️ Enhanced Watchdog started! Monitoring main.py...")
     halt_logged = False
 

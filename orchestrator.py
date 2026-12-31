@@ -485,9 +485,13 @@ class AccountOrchestrator:
                 return True
 
             except ChatWriteForbiddenError:
-                self.logger.warning("%s не может писать в чат %s (бан в чате). Ротация.", acc.name, chat_id)
-                # Локальный бан в одном чате не должен навсегда выключать аккаунт глобально
-                account_pool.ban_in_chat(acc.session_name, chat_id)
+                self.logger.warning("%s не может писать в чат %s (бан). Ротация.", acc.name, chat_id)
+                account_pool.mark_failed(
+                    acc.session_name,
+                    error_code=403,
+                    chat_id=chat_id,
+                    max_failures=self.max_consecutive_failures,
+                )
                 self.set_cooldown(acc.session_name, self.account_cooldown_seconds)
                 continue
 

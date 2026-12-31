@@ -721,7 +721,7 @@ def _read_log_tail(log_file: str, lines: int, max_bytes: int = 2 * 1024 * 1024) 
         nl = chunk.find(b"\n")
         if nl != -1:
             chunk = chunk[nl + 1:]
-    text = chunk.decode("utf-8", errors="replace")
+    text = chunk.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     return text.splitlines(keepends=True)[-lines:]
 
 

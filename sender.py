@@ -138,7 +138,7 @@ async def execute_task(store: PipelineStore, task: Task, client, live: bool = Tr
         except Exception:
             logger.exception("Не удалось сохранить статус unknown при прерывании задания %s", task.id)
         raise
-    except _FLOOD_ERRORS as e:
+    except (FloodWaitError,) + _FLOOD_ERRORS as e:
         seconds = int(getattr(e, "seconds", 0) or 0) or 60
         store.set_pause("account", task.account_session, seconds)
         task.status = "queued"
