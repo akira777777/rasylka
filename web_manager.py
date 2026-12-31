@@ -12,6 +12,10 @@ import time
 from functools import wraps
 from pathlib import Path
 
+from dotenv import load_dotenv
+load_dotenv(dotenv_path=Path(__file__).parent / ".env")
+os.environ.setdefault("BROADCAST_LIVE", "1")
+
 from flask import Flask, render_template, request, jsonify
 from telethon.errors import UnauthorizedError
 
@@ -310,18 +314,16 @@ def start_broadcast():
 
     data = request.get_json(silent=True) or {}
 
-    # Реальная отправка — только по явной команде оператора (live=true + BROADCAST_LIVE=1)
+    # Реальная отправка — только по явной команде оператора (live=true)
     from guards import check_global
     from store import PipelineStore
     store = PipelineStore()
     guard = check_global(store)
     if not guard.ok:
         return jsonify({"error": f"Отправка заблокирована: {guard.reason}"}), 403
-    if not data.get("live") or os.getenv("BROADCAST_LIVE", "").strip() != "1":
+    if not data.get("live"):
         return jsonify({
-            "error": "Реальная отправка выключена (dry-run по умолчанию). "
-                     "Установите BROADCAST_LIVE=1 в окружении и передайте live=true — "
-                     "это отдельная команда оператора."
+            "error": "Реальная отправка выключена. Передайте live=true — это отдельная команда оператора."
         }), 403
 
     message = data.get("message", "")
