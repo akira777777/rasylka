@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from domain import Candidate, Campaign, Permission, AccountRecord, Task
+from domain import Candidate, Campaign, Permission, AccountRecord, Task, MembershipRecord
 
 try:
     import psutil
@@ -211,7 +211,7 @@ class PipelineStore:
         self.halt_file = Path(halt_file)
         self._locks = {
             name: _FileLock(self.data_dir, name)
-            for name in ("candidates", "campaigns", "tasks", "registry", "pauses", "events")
+            for name in ("candidates", "campaigns", "tasks", "registry", "pauses", "events", "memberships")
         }
 
     # ------------------------------------------------------------------
@@ -638,3 +638,37 @@ class PipelineStore:
 
     def list_campaigns(self) -> list[Campaign]:
         return [Campaign.from_dict(d) for d in self._read("campaigns")]
+
+    # ------------------------------------------------------------------
+    # Членство аккаунтов в чатах (матрица account × chat)
+    # ------------------------------------------------------------------
+    def upsert_membership(self, record: MembershipRecord) -> MembershipRecord:
+        with self._locks["memberships"]:
+            raw = self._read("memberships")
+            raw = [
+                d for d in raw
+                if not (int(d.get("chat_id", 0)) == int(record.chat_id)
+                        and d.get("account_session") == record.account_session)
+            ]
+            raw.append(record.to_dict())
+            self._write("memberships", raw)
+        return record
+
+    def list_memberships(
+        self,
+        chat_id: Optional[int] = None,
+        account_session: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> list[MembershipRecord]:
+        items = [MembershipRecord.from_dict(d) for d in self._read("memberships")]
+        if chat_id is not None:
+            items = [m for m in items if int(m.chat_id) == int(chat_id)]
+        if account_session is not None:
+            items = [m for m in items if m.account_session == account_session]
+        if status is not None:
+            items = [m for m in items if m.status == status]
+        return items
+
+    def get_membership(self, chat_id: int, account_session: str) -> Optional[MembershipRecord]:
+        matches = self.list_memberships(chat_id=chat_id, account_session=account_session)
+        return matches[0] if matches else None

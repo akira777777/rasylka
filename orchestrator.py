@@ -231,8 +231,13 @@ class AccountOrchestrator:
             await asyncio.sleep(2)
         return results
 
-    async def master_invite_account_to_chat(self, chat_identifier, target_session: str) -> bool:
-        """Мастер добавляет конкретный аккаунт в чат (по username, ID или ссылке на чат)."""
+    async def master_invite_account_to_chat(self, chat_identifier, target_session: str,
+                                            *, store=None, invite_link: Optional[str] = None,
+                                            allow_restricted: bool = False) -> bool:
+        """Мастер безопасно добавляет аккаунт в чат через membership_manager (с fallback и паузами)."""
+        from membership_manager import safe_join_worker
+        from store import PipelineStore
+
         master = account_pool.get_master_account()
         if not master:
             logger.error("Мастер-аккаунт не найден в пуле")
@@ -242,84 +247,63 @@ class AccountOrchestrator:
             logger.error("Целевой аккаунт %s не найден", target_session)
             return False
 
-        try:
-            norm = self._normalize_chat_identifier(chat_identifier)
-        except ValueError as e:
-            logger.warning("%s", e)
-            return False
-
+        st = store if store is not None else PipelineStore()
+        anti_ban = load_config().get("anti_ban") or {}
         master_client = await self._get_client(master)
-        target_input_user = None
-        try:
-            # session_name ≠ Telegram username: берём User через сессию воркера, затем сразу
-            # отключаем воркера, чтобы не держать SQLite .session открытым (database is locked).
-            target_client = await target.connect()
-            try:
-                target_me = await target_client.get_me()
-                if target_me is None:
-                    logger.warning("Воркер %s не авторизован — пропускаем приглашение", target_session)
-                    return False
-                target_input_user = await master_client.get_input_entity(target_me)
-            finally:
-                try:
-                    await target.disconnect()
-                except Exception:
-                    logger.exception("Не удалось отключить воркер %s после get_me", target_session)
 
-            if target_input_user is None:
-                return False
+        async def _worker_factory(session_name: str):
+            acc = self._find_account_by_session(session_name)
+            return await acc.connect() if acc is not None else None
 
-            digits = norm.removeprefix("-")
-            lookup = int(norm) if digits.isascii() and digits.isdigit() else norm
-            entity = await master_client.get_entity(lookup)
-            # Для супергрупп и каналов — InviteToChannelRequest
-            if isinstance(entity, (Channel, InputPeerChannel)):
-                await master_client(InviteToChannelRequest(
-                    channel=entity,
-                    users=[target_input_user]
-                ))
-            # Для обычных чатов — AddChatUserRequest
-            elif isinstance(entity, (Chat, InputPeerChat)):
-                chat_target_id = entity.chat_id if isinstance(entity, InputPeerChat) else entity.id
-                await master_client(AddChatUserRequest(
-                    chat_id=chat_target_id,
-                    user_id=target_input_user,
-                    fwd_limit=0
-                ))
-            else:
-                # Общий случай — пробуем InviteToChannelRequest
-                await master_client(InviteToChannelRequest(
-                    channel=entity,
-                    users=[target_input_user]
-                ))
-            logger.info("Мастер добавил аккаунт %s в чат %s", target_session, norm)
-            return True
-        except UserPrivacyRestrictedError:
-            logger.warning("Мастер не может добавить %s в чат %s: приватность пользователя", target_session, norm)
-            return False
-        except UserNotMutualContactError:
-            logger.warning("Мастер не может добавить %s в чат %s: не взаимный контакт", target_session, norm)
-            return False
-        except UserAlreadyParticipantError:
-            logger.info("Аккаунт %s уже в чате %s", target_session, norm)
-            return True
-        except Exception as e:
-            logger.warning("Ошибка добавления мастера %s в чат %s: %s", target_session, norm, e)
-            return False
+        rec = await safe_join_worker(
+            master_client,
+            _worker_factory,
+            st,
+            chat_identifier,
+            target_session,
+            master_session=master.session_name,
+            invite_link=invite_link,
+            anti_ban=anti_ban,
+            allow_restricted=allow_restricted,
+        )
+        return rec.status == "member"
 
-    async def master_invite_all_workers_to_chat(self, chat_identifier) -> dict[str, bool]:
-        """Мастер добавляет все рабочие аккаунты (кроме себя) в указанный чат."""
+    async def master_invite_all_workers_to_chat(self, chat_identifier,
+                                                *, store=None, invite_link: Optional[str] = None,
+                                                allow_restricted: bool = False) -> dict[str, bool]:
+        """Мастер безопасно добавляет рабочие аккаунты в указанный чат с jitter-паузами."""
+        from membership_manager import safe_join_batch
+        from store import PipelineStore
+
         master = account_pool.get_master_account()
         if not master:
             logger.error("Мастер-аккаунт не найден в пуле")
             return {}
+        st = store if store is not None else PipelineStore()
+        anti_ban = load_config().get("anti_ban") or {}
+        master_client = await self._get_client(master)
         workers = [a for a in account_pool.accounts if a.is_active and not a.is_master]
-        results: dict[str, bool] = {}
-        for acc in workers:
-            ok = await self.master_invite_account_to_chat(chat_identifier, acc.session_name)
-            results[acc.session_name] = ok
-            await asyncio.sleep(3)  # пауза между приглашениями, чтобы не триггерить FloodWait
-        return results
+        pairs = [(a.session_name, chat_identifier) for a in workers]
+        links = {str(chat_identifier): invite_link} if invite_link else None
+
+        async def _worker_factory(session_name: str):
+            acc = self._find_account_by_session(session_name)
+            return await acc.connect() if acc is not None else None
+
+        summary = await safe_join_batch(
+            master_client,
+            _worker_factory,
+            st,
+            pairs,
+            master_session=master.session_name,
+            invite_links=links,
+            anti_ban=anti_ban,
+            allow_restricted=allow_restricted,
+        )
+        return {
+            r["account_session"]: (r["status"] == "member")
+            for r in summary["results"]
+        }
 
     # ------------------------------------------------------------------
     # Подбор доступного аккаунта

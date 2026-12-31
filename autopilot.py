@@ -38,6 +38,7 @@ from typing import Callable, Optional
 from account_manager import AccountPool, account_pool, check_spambot
 from config_loader import load_config, setup_logging
 from guards import _is_night_hour
+from membership_manager import safe_join_batch
 from sender import run_queue
 from store import PipelineStore
 from supabase_sync import SupabaseAccountSync, _load_dotenv_if_present
@@ -99,6 +100,8 @@ async def run_cycle(
     max_tasks: int = 10,
     force_spambot: bool = False,
     spambot_every: float = 21600.0,
+    join_missing: bool = False,
+    max_joins_per_cycle: int = 2,
     supabase: Optional[SupabaseAccountSync] = None,
     skip_supabase: bool = False,
     client_provider: Optional[Callable[[str], object]] = None,
@@ -119,6 +122,9 @@ async def run_cycle(
         "message_chars": len(load_campaign_message(message_path)),
         "supabase_pulled": 0,
         "supabase_pushed": 0,
+        "memberships_pulled": 0,
+        "memberships_pushed": 0,
+        "join_summary": {},
         "queue_processed": 0,
         "warmup": {},
         "spambot_checked": 0,
@@ -130,7 +136,11 @@ async def run_cycle(
         try:
             report["supabase_pulled"] = sb.pull_to_store(store, preserve_local_defaults=True)
         except Exception as e:
-            logger.warning("Supabase pull не удался: %s", e)
+            logger.warning("Supabase pull (accounts) не удался: %s", e)
+        try:
+            report["memberships_pulled"] = sb.pull_memberships(store, preserve_local_defaults=True)
+        except Exception as e:
+            logger.warning("Supabase pull (memberships) не удался: %s", e)
 
     # 2. Обнаружение сессий и синхронизация профилей устройств / прокси / лимитов
     pool.discover_sessions()
@@ -244,12 +254,44 @@ async def run_cycle(
         report["queue_processed"] = await queue_coro
         report["warmup"] = {"skipped": "dry_run" if not live else "no_connected_accounts"}
 
+    # Безопасный добор clean-воркеров в недостающие чаты (по флагу --join-missing)
+    if live and join_missing and not store.is_halted():
+        master_acc = pool.get_master_account()
+        if master_acc is not None:
+            pending_pairs = [
+                (m.account_session, m.chat_id)
+                for m in store.list_memberships()
+                if m.status in ("not_member", "pending_invite")
+                and m.account_session != master_acc.session_name
+                and (store.get_account(m.account_session) is not None
+                     and store.get_account(m.account_session).spambot_status == "clean")
+            ]
+            if pending_pairs:
+                try:
+                    m_cli = await _get_or_connect(master_acc.session_name)
+                    if m_cli is not None:
+                        report["join_summary"] = await safe_join_batch(
+                            m_cli,
+                            _get_or_connect,
+                            store,
+                            pending_pairs,
+                            master_session=master_acc.session_name,
+                            anti_ban=anti_ban,
+                            max_joins=max_joins_per_cycle,
+                        )
+                except Exception as e:
+                    logger.warning("Ошибка safe_join_batch в autopilot: %s", e)
+
     # 5. Supabase push после цикла
     if sb is not None and sb.is_configured:
         try:
             report["supabase_pushed"] = sb.push_store_accounts(store)
         except Exception as e:
-            logger.warning("Supabase push не удался: %s", e)
+            logger.warning("Supabase push (accounts) не удался: %s", e)
+        try:
+            report["memberships_pushed"] = sb.push_memberships(store)
+        except Exception as e:
+            logger.warning("Supabase push (memberships) не удался: %s", e)
 
     store.log_event(
         "autopilot_cycle",
@@ -278,6 +320,7 @@ async def run_forever(args: argparse.Namespace) -> int:
                 max_tasks=args.max_tasks,
                 force_spambot=(args.check_spambot and first),
                 spambot_every=args.spambot_every,
+                join_missing=args.join_missing,
                 skip_supabase=args.skip_supabase,
             )
             first = False
@@ -313,6 +356,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--with-web", action="store_true", help="Запустить веб-панель управления в фоне")
     p.add_argument("--message", default="content/message.txt", help="Путь к файлу сообщения кампании")
     p.add_argument("--max-tasks", type=int, default=10, help="Максимум задач очереди за один цикл")
+    p.add_argument("--join-missing", action="store_true", help="Безопасно добавлять clean-воркеров в недостающие чаты (до 2/цикл)")
     p.add_argument("--skip-supabase", action="store_true", help="Отключить синхронизацию с Supabase")
     return p.parse_args(argv)
 

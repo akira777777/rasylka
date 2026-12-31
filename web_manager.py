@@ -1601,6 +1601,121 @@ def pipeline_permission_revoke(permission_id):
     return jsonify({"message": "Разрешение отозвано"}), 200
 
 
+@app.route("/api/dashboard/summary", methods=["GET"])
+@require_auth
+def dashboard_summary():
+    """Единая сводка состояния: аккаунты, лимиты, матрица membership, очередь, паузы."""
+    from guards import effective_account_daily_limit
+    from store import PipelineStore
+
+    store = PipelineStore()
+    cfg = load_config()
+    anti_ban = cfg.get("anti_ban") or {}
+    base_limit = int(anti_ban.get("daily_limit_per_account", 15) or 15)
+
+    accounts_out = []
+    for a in store.list_accounts():
+        accounts_out.append({
+            "session_name": a.session_name,
+            "is_active": a.is_active,
+            "spambot_status": a.spambot_status,
+            "device_model": a.device_model,
+            "proxy_configured": bool(a.proxy),
+            "effective_daily_limit": effective_account_daily_limit(a, base_limit=base_limit),
+            "sent_today": store.sent_today_by_account(a.session_name),
+            "flood_cooldown_until": a.flood_cooldown_until,
+            "paused": store.pause_active("account", a.session_name),
+        })
+
+    memberships = [m.to_dict() for m in store.list_memberships()]
+    membership_counts: dict[str, int] = {}
+    for m in memberships:
+        st = m.get("status", "unknown")
+        membership_counts[st] = membership_counts.get(st, 0) + 1
+
+    tasks = store.list_tasks()
+    queue_counts: dict[str, int] = {}
+    for t in tasks:
+        queue_counts[t.status] = queue_counts.get(t.status, 0) + 1
+
+    return jsonify({
+        "halted": store.is_halted(),
+        "halt_reason": store.get_halt_reason() if store.is_halted() else "",
+        "accounts": accounts_out,
+        "memberships": memberships,
+        "membership_counts": membership_counts,
+        "queue_counts": queue_counts,
+        "pauses": store.list_active_pauses(),
+    }), 200
+
+
+@app.route("/api/pipeline/memberships/check", methods=["POST"])
+@require_auth
+def pipeline_memberships_check():
+    """Проверяет членство аккаунтов в указанном чате (или во всех chat_ids из config.json)."""
+    from membership_manager import check_membership
+    from store import PipelineStore
+
+    data = request.get_json(silent=True) or {}
+    chat_ids = data.get("chat_ids") or load_config().get("chat_ids", [])
+    sessions = data.get("sessions") or [a.session_name for a in account_pool.accounts if a.is_active]
+    store = PipelineStore()
+
+    async def _run():
+        results = []
+        for sname in sessions:
+            acc = next((a for a in account_pool.accounts if a.session_name == sname), None)
+            if acc is None:
+                continue
+            try:
+                cli = await acc.connect()
+                for cid in chat_ids:
+                    rec = await check_membership(cli, store, cid, sname)
+                    results.append(rec.to_dict())
+            except Exception as e:
+                logger.warning("Ошибка check_membership для %s: %s", sname, e)
+            finally:
+                try:
+                    await acc.disconnect()
+                except Exception:
+                    pass
+        return results
+
+    try:
+        res = _run_master_action(_run)
+        return jsonify({"results": res}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/pipeline/memberships/join", methods=["POST"])
+@require_auth
+def pipeline_memberships_join():
+    """Запускает безопасный добор clean-воркеров в указанный чат."""
+    from store import PipelineStore
+
+    data = request.get_json(silent=True) or {}
+    chat_identifier = data.get("chat_id")
+    if not chat_identifier:
+        return jsonify({"error": "Не указан chat_id"}), 400
+    invite_link = data.get("invite_link") or None
+    allow_restricted = bool(data.get("allow_restricted", False))
+    store = PipelineStore()
+    async def _run():
+        return await orchestrator.master_invite_all_workers_to_chat(
+            chat_identifier,
+            store=store,
+            invite_link=invite_link,
+            allow_restricted=allow_restricted,
+        )
+
+    try:
+        res = _run_master_action(_run)
+        return jsonify({"results": res}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 if __name__ == "__main__":
     host = os.getenv("WEB_HOST", "127.0.0.1")
     try:
