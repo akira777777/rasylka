@@ -1,0 +1,414 @@
+"""
+Персистентное хранилище конвейера «Рассылка».
+
+• Данные лежат в каталоге data/ (вне Git): candidates.json, campaigns.json,
+  tasks.json, registry.json, pauses.json, events.json.
+• Запись атомарная (temp + os.replace), как в config_loader.save_config.
+• Эксклюзивность между процессами — через lock-файл (O_CREAT|O_EXCL) с pid
+  и таймстампом; протухшие блоки (> LOCK_STALE_SECONDS) считаются сбитыми.
+• claim_task гарантирует, что одно задание не возьмут два воркера одновременно.
+• При загрузке задания в статусе sending считаются «упавшими»: переводятся
+  в unknown и НЕ повторяются автоматически (результат нельзя подтвердить).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+from domain import Candidate, Campaign, Permission, AccountRecord, Task
+
+logger = logging.getLogger("store")
+
+LOCK_STALE_SECONDS = 120
+
+
+class StoreLockError(RuntimeError):
+    """Не удалось получить эксклюзивную блокировку хранилища."""
+
+
+class _FileLock:
+    """Лёгкий кросс-процессный лок: data/<name>.lock с pid и временем."""
+
+    def __init__(self, data_dir: Path, name: str):
+        self.path = data_dir / f"{name}.lock"
+        self._thread_lock = threading.Lock()
+
+    def __enter__(self):
+        self._thread_lock.acquire()
+        deadline = time.time() + 10
+        while True:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, f"{os.getpid()} {time.time()}".encode("ascii"))
+                os.close(fd)
+                return self
+            except FileExistsError:
+                # Сбитый лок от мёртвого процесса — выкидываем
+                try:
+                    stat = os.stat(self.path)
+                    if time.time() - stat.st_mtime > LOCK_STALE_SECONDS:
+                        self.path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                if time.time() > deadline:
+                    self._thread_lock.release()
+                    raise StoreLockError(f"Хранилище занято: {self.path}")
+                time.sleep(0.05)
+            except OSError as e:
+                self._thread_lock.release()
+                raise StoreLockError(f"Не удалось захватить лок {self.path}: {e}")
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._thread_lock.release()
+        return False
+
+
+def _atomic_write_json(path: Path, data) -> None:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=str(path.parent), delete=False, suffix=".tmp"
+    ) as f:
+        tmp_name = f.name
+        json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_name, path)
+
+
+class PipelineStore:
+    """Хранилище кандидатов, кампаний, заданий, реестра, пауз и журнала событий."""
+
+    def __init__(self, data_dir: str = "data", halt_file: str = "HALT"):
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.halt_file = Path(halt_file)
+        self._locks = {
+            name: _FileLock(self.data_dir, name)
+            for name in ("candidates", "campaigns", "tasks", "registry", "pauses", "events")
+        }
+
+    # ------------------------------------------------------------------
+    # Базовые операции с коллекциями
+    # ------------------------------------------------------------------
+    def _path(self, name: str) -> Path:
+        return self.data_dir / f"{name}.json"
+
+    def _read(self, name: str) -> list:
+        path = self._path(name)
+        if not path.exists():
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError) as e:
+            logger.error("Не удалось прочитать %s: %s", path, e)
+            return []
+
+    def _write(self, name: str, items: list) -> None:
+        _atomic_write_json(self._path(name), items)
+
+    # ------------------------------------------------------------------
+    # Кандидаты
+    # ------------------------------------------------------------------
+    def add_candidates(self, chats: list[dict], source: str, relevance_basis: str = "") -> list[Candidate]:
+        """Сохраняет найденные чаты как КАНДИДАТОВ. Ничего не пишет в очередь.
+
+        Дедупликация по chat_id: существующий кандидат не дублируется,
+        у него обновляется checked_at.
+        """
+        added: list[Candidate] = []
+        with self._locks["candidates"]:
+            raw = self._read("candidates")
+            by_id = {c["chat_id"]: c for c in raw}
+            now = time.time()
+            for chat in chats:
+                cid = chat.get("chat_id")
+                if cid is None:
+                    continue
+                if cid in by_id:
+                    by_id[cid]["checked_at"] = now
+                    continue
+                cand = Candidate(
+                    chat_id=int(cid),
+                    title=chat.get("title", "") or "",
+                    username=chat.get("username"),
+                    is_channel=bool(chat.get("is_channel", False)),
+                    members=int(chat.get("members", 0) or 0),
+                    source=source,
+                    found_at=now,
+                    checked_at=now,
+                    relevance_basis=relevance_basis or chat.get("relevance_basis", ""),
+                    publication_rules=chat.get("publication_rules", ""),
+                    status="candidate",
+                )
+                by_id[cid] = cand.to_dict()
+                added.append(cand)
+            self._write("candidates", list(by_id.values()))
+        return added
+
+    def list_candidates(self, status: Optional[str] = None) -> list[Candidate]:
+        items = [Candidate.from_dict(d) for d in self._read("candidates")]
+        if status:
+            items = [c for c in items if c.status == status]
+        return items
+
+    def set_candidate_status(self, candidate_id: str, status: str, note: str = "") -> Optional[Candidate]:
+        with self._locks["candidates"]:
+            raw = self._read("candidates")
+            for d in raw:
+                if d.get("id") == candidate_id:
+                    d["status"] = status
+                    d["review_note"] = note
+                    d["checked_at"] = time.time()
+                    self._write("candidates", raw)
+                    return Candidate.from_dict(d)
+        return None
+
+    # ------------------------------------------------------------------
+    # Реестр аккаунтов и разрешений
+    # ------------------------------------------------------------------
+    def upsert_account(self, record: AccountRecord) -> AccountRecord:
+        with self._locks["registry"]:
+            raw = self._read("registry")
+            raw = [d for d in raw if d.get("kind") != "account" or d.get("session_name") != record.session_name]
+            d = record.to_dict()
+            d["kind"] = "account"
+            raw.append(d)
+            self._write("registry", raw)
+        return record
+
+    def list_accounts(self) -> list[AccountRecord]:
+        raw = self._read("registry")
+        return [AccountRecord.from_dict(d) for d in raw if d.get("kind") == "account"]
+
+    def get_account(self, session_name: str) -> Optional[AccountRecord]:
+        for acc in self.list_accounts():
+            if acc.session_name == session_name:
+                return acc
+        return None
+
+    def upsert_permission(self, perm: Permission) -> Permission:
+        with self._locks["registry"]:
+            raw = self._read("registry")
+            raw = [d for d in raw if not (d.get("kind") == "permission" and d.get("id") == perm.id)]
+            d = perm.to_dict()
+            d["kind"] = "permission"
+            raw.append(d)
+            self._write("registry", raw)
+        return perm
+
+    def list_permissions(self, chat_id: Optional[int] = None,
+                         account_session: Optional[str] = None) -> list[Permission]:
+        raw = self._read("registry")
+        items = [Permission.from_dict(d) for d in raw if d.get("kind") == "permission"]
+        if chat_id is not None:
+            items = [p for p in items if p.chat_id == chat_id]
+        if account_session is not None:
+            items = [p for p in items if p.account_session == account_session]
+        return items
+
+    def revoke_permission(self, permission_id: str) -> bool:
+        with self._locks["registry"]:
+            raw = self._read("registry")
+            for d in raw:
+                if d.get("kind") == "permission" and d.get("id") == permission_id:
+                    d["status"] = "revoked"
+                    self._write("registry", raw)
+                    return True
+        return False
+    # ------------------------------------------------------------------
+    # Паузы и аварийная остановка
+    # ------------------------------------------------------------------
+    def _read_pauses(self) -> dict:
+        path = self._path("pauses")
+        if not path.exists():
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def set_pause(self, kind: str, key: str, seconds: float) -> float:
+        """Ставит паузу (account|chat|campaign). Возвращает timestamp окончания.
+
+        Пауза сохраняется на диск и переживает перезапуск.
+        Существующую более длинную паузу не укорачивает.
+        """
+        until = time.time() + max(0.0, seconds)
+        with self._locks["pauses"]:
+            pauses = self._read_pauses()
+            bucket = pauses.setdefault(kind, {})
+            existing = float(bucket.get(key, 0))
+            bucket[key] = max(existing, until)
+            _atomic_write_json(self._path("pauses"), pauses)
+        return bucket[key]
+
+    def get_pause(self, kind: str, key: str) -> float:
+        return float(self._read_pauses().get(kind, {}).get(key, 0))
+
+    def pause_active(self, kind: str, key: str) -> bool:
+        return self.get_pause(kind, key) > time.time()
+
+    def clear_pause(self, kind: str, key: str) -> None:
+        with self._locks["pauses"]:
+            pauses = self._read_pauses()
+            pauses.get(kind, {}).pop(key, None)
+            _atomic_write_json(self._path("pauses"), pauses)
+
+    def is_halted(self) -> bool:
+        return self.halt_file.exists()
+
+    def set_halt(self, reason: str = "") -> None:
+        self.halt_file.write_text(reason or "аварийная остановка", encoding="utf-8")
+
+    def clear_halt(self) -> None:
+        self.halt_file.unlink(missing_ok=True)
+
+    # ------------------------------------------------------------------
+    # Задания очереди
+    # ------------------------------------------------------------------
+    def add_task(self, task: Task) -> Task:
+        """Добавляет задание, не допуская дублей по publish_key.
+
+        Задание в статусах sent/unknown/queued/sending/paused с тем же ключом
+        блокирует повторную постановку (защита от републикации).
+        """
+        with self._locks["tasks"]:
+            raw = self._read("tasks")
+            for d in raw:
+                if d.get("publish_key") == task.publish_key and d.get("status") in ("sent", "unknown", "queued", "sending", "paused", "failed", "blocked"):
+                    logger.info("Задание с ключом %s уже существует (%s) — пропуск",
+                                task.publish_key, d.get("status"))
+                    return Task.from_dict(d)
+            raw.append(task.to_dict())
+            self._write("tasks", raw)
+        return task
+
+    def list_tasks(self, status: Optional[str] = None) -> list[Task]:
+        items = [Task.from_dict(d) for d in self._read("tasks")]
+        if status:
+            if isinstance(status, (list, tuple)):
+                items = [t for t in items if t.status in status]
+            else:
+                items = [t for t in items if t.status == status]
+        return items
+
+    def get_task(self, task_id: str) -> Optional[Task]:
+        for d in self._read("tasks"):
+            if d.get("id") == task_id:
+                return Task.from_dict(d)
+        return None
+
+    def update_task(self, task: Task) -> Task:
+        """Атомарно обновляет задание по id (полная замена записи)."""
+        task.updated_at = time.time()
+        with self._locks["tasks"]:
+            raw = self._read("tasks")
+            for i, d in enumerate(raw):
+                if d.get("id") == task.id:
+                    raw[i] = task.to_dict()
+                    break
+            self._write("tasks", raw)
+        return task
+
+    def claim_task(self, worker_id: str, lease_seconds: float = 300.0) -> Optional[Task]:
+        """Атомарно забирает следующее задание себе.
+
+        Два воркера не могут получить одно задание: claim выполняется под
+        локом, статус меняется на sending с lease. Если lease истёк (воркер
+        упал) — задание считается с неизвестным результатом (unknown).
+        """
+        now = time.time()
+        with self._locks["tasks"]:
+            raw = self._read("tasks")
+            changed = False
+            for d in raw:
+                # Восстановление после падения: sending с истёкшим lease -> unknown
+                if d.get("status") == "sending" and float(d.get("lease_expires", 0)) < now:
+                    d["status"] = "unknown"
+                    d["block_reason"] = "воркер упал или истёк lease; результат неподтверждён"
+                    d["updated_at"] = now
+                    changed = True
+                    continue
+                if d.get("status") != "queued":
+                    continue
+                if float(d.get("run_after", 0)) > now:
+                    continue
+                d["status"] = "sending"
+                d["worker_id"] = worker_id
+                d["lease_expires"] = now + lease_seconds
+                d["attempts"] = int(d.get("attempts", 0)) + 1
+                d["updated_at"] = now
+                changed = True
+                self._write("tasks", raw)
+                return Task.from_dict(d)
+            if changed:
+                self._write("tasks", raw)
+        return None
+
+    def sent_today_count(self, chat_id: int) -> int:
+        """Сколько подтверждённых публикаций в чат за последние сутки."""
+        cutoff = time.time() - 86400
+        count = 0
+        for d in self._read("tasks"):
+            if d.get("chat_id") == chat_id and d.get("status") == "sent":
+                if float(d.get("sent_at") or 0) >= cutoff:
+                    count += 1
+        return count
+
+    # ------------------------------------------------------------------
+    # Журнал событий (результаты и причины блокировок)
+    # ------------------------------------------------------------------
+    def log_event(self, event: str, reason: str = "", **extra) -> dict:
+        record = {
+            "id": event + "_" + str(int(time.time() * 1000)),
+            "ts": time.time(),
+            "event": event,
+            "reason": reason,
+            **extra,
+        }
+        with self._locks["events"]:
+            raw = self._read("events")
+            raw.append(record)
+            # Ограничиваем журнал, чтобы файл не рос бесконечно
+            if len(raw) > 5000:
+                raw = raw[-5000:]
+            self._write("events", raw)
+        return record
+
+    def list_events(self, limit: int = 100) -> list[dict]:
+        raw = self._read("events")
+        return raw[-limit:]
+    # ------------------------------------------------------------------
+    # Кампании
+    # ------------------------------------------------------------------
+    def save_campaign(self, campaign: Campaign) -> Campaign:
+        with self._locks["campaigns"]:
+            raw = self._read("campaigns")
+            raw = [d for d in raw if d.get("id") != campaign.id]
+            raw.append(campaign.to_dict())
+            self._write("campaigns", raw)
+        return campaign
+
+    def get_campaign(self, campaign_id: str) -> Optional[Campaign]:
+        for d in self._read("campaigns"):
+            if d.get("id") == campaign_id:
+                return Campaign.from_dict(d)
+        return None
+
+    def list_campaigns(self) -> list[Campaign]:
+        return [Campaign.from_dict(d) for d in self._read("campaigns")]

@@ -1,9 +1,18 @@
 # Секреты и токены (никогда не коммитить!)
+.env
 bot_token.txt
 backup_tokens.txt
 config.json
-tg_session.session
-tg_session.session-journal
+*.session
+*.session-journal
+sessions/
+damaged/
+
+# Данные конвейера (кандидаты, кампании, очередь, реестр, паузы)
+data/
+
+# Аварийная остановка
+HALT
 
 # Логи
 *.log
@@ -26,3 +35,14 @@ env/
 Thumbs.db
 .DS_Store
 nul
+
+# Состояние и PID
+bot_running.pid
+account_state.json
+orchestrator_state.json
+broadcast_state.json
+bot_watchdog.log
+
+# Временные файлы
+*.tmp
+*.temp

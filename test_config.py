@@ -12,49 +12,25 @@ from config_loader import load_config
 
 
 def check_setup():
-    print("🔍 Проверка настройки бота для рассылки...")
+    print("[CHECK] Проверка настройки бота для рассылки...")
     print("=" * 50)
 
     errors = []
     warnings = []
 
-    # 1. Проверяем bot_token.txt
-    if os.path.exists("bot_token.txt"):
-        with open("bot_token.txt", "r", encoding="utf-8") as f:
-            content = f.read().strip()
-
-        lines = [line.strip() for line in content.split("\n") if line.strip()]
-        token = lines[0] if lines else None
-
-        if token and len(token) > 10 and token != "BOT_TOKEN_PLACEHOLDER":
-            print(f"✅ bot_token.txt найден и содержит токен!")
-            parts = token.split(":")
-            if len(parts) == 2 and len(parts[0]) >= 9:
-                print("   Формат токена корректен!")
-            else:
-                warnings.append("⚠️ Токен может быть коротким (проверьте формат)")
-        elif token:
-            errors.append(
-                f"❌ bot_token.txt содержит placeholder или слишком короткий токен: {token[:20]}..."
-            )
-        else:
-            errors.append("❌ bot_token.txt пуст или некорректно заполнен!")
-    else:
-        errors.append("❌ Файл bot_token.txt не найден!")
-
-    # 2. Проверяем config.json
+    # 1. Проверяем config.json (Telethon использует .session файлы, не bot_token.txt)
     if os.path.exists("config.json"):
         try:
             config = load_config()
-            print("✅ config.json загружен корректно!")
+            print("[OK] config.json загружен корректно!")
 
             required_keys = ["interval_hours", "chat_ids"]
             for key in required_keys:
                 if key not in config:
-                    errors.append(f"❌ В config.json отсутствует ключ: {key}")
+                    errors.append(f"[ERR] В config.json отсутствует ключ: {key}")
 
             if "chat_ids" in config and len(config["chat_ids"]) > 0:
-                print(f"✅ Чаты для рассылки найдены ({len(config['chat_ids'])} шт.)")
+                print(f"[OK] Чаты для рассылки найдены ({len(config['chat_ids'])} шт.)")
                 clean_count = 0
                 for i, cid in enumerate(config["chat_ids"]):
                     clean_cid = str(cid).replace("#", "").strip().replace('"', "").replace("'", "")
@@ -63,20 +39,36 @@ def check_setup():
                         clean_count += 1
                 if clean_count < len(config["chat_ids"]):
                     warnings.append(
-                        f"⚠️ Из {len(config['chat_ids'])} чатов только {clean_count} имеют корректный формат!"
+                        f"[WARN] Из {len(config['chat_ids'])} чатов только {clean_count} имеют корректный формат!"
                     )
             elif "chat_ids" in config and len(config["chat_ids"]) == 0:
-                errors.append("❌ chat_ids пуст! Добавьте хотя бы одну группу.")
+                errors.append("[ERR] chat_ids пуст! Добавьте хотя бы одну группу.")
+
+            # Проверяем anti_ban секцию (нужна оркестратору)
+            if "anti_ban" not in config:
+                warnings.append("[WARN] В config.json отсутствует секция anti_ban (используются дефолты)")
 
         except json.JSONDecodeError as e:
-            errors.append(f"❌ Ошибка JSON в config.json: {e}")
+            errors.append(f"[ERR] Ошибка JSON в config.json: {e}")
     else:
-        errors.append("❌ Файл config.json не найден!")
+        errors.append("[ERR] Файл config.json не найден!")
+
+    # 2. Проверяем .session файлы
+    print("\n[DIR] Проверка .session файлов:")
+    session_files = [f for f in os.listdir(".") if f.endswith(".session")]
+    if session_files:
+        print(f"[OK] Найдено {len(session_files)} .session файлов:")
+        for f in session_files[:10]:
+            print(f"      - {f}")
+        if len(session_files) > 10:
+            print(f"      ... и ещё {len(session_files) - 10}")
+    else:
+        warnings.append("[WARN] .session файлы не найдены! Создайте их через Telethon (см. QUICK_START.md)")
 
     # 3. Проверяем папку content/ и медиафайлы
-    print("\n📁 Проверка медиафайлов:")
+    print("\n[DIR] Проверка медиафайлов:")
     if os.path.exists("./content"):
-        print("✅ Папка content/ существует!")
+        print("[OK] Папка content/ существует!")
         files = [f for f in os.listdir("./content") if os.path.isfile(os.path.join("./content", f))]
         if len(files) > 0:
             print(f"   Найдено {len(files)} файлов:")
@@ -85,47 +77,56 @@ def check_setup():
                 size_mb = os.path.getsize(full) / (1024 * 1024)
                 print(f"      - {f} ({size_mb:.2f} MB)")
         else:
-            warnings.append("⚠️ Папка content/ пуста! Добавьте медиафайлы.")
+            warnings.append("[WARN] Папка content/ пуста! Добавьте медиафайлы.")
     else:
-        errors.append("❌ Папка content/ не найдена!")
+        warnings.append("[WARN] Папка content/ не найдена! Будет создана автоматически.")
 
-    # 4. Проверяем зависимости (pip)
-    print("\n📦 Проверка зависимостей:")
+    # 4. Проверяем переменные окружения (API_ID, API_HASH)
+    print("\n[ENV] Проверка переменных окружения:")
+    api_id = os.getenv("TELETHON_API_ID") or os.getenv("API_ID")
+    api_hash = os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH")
+    if api_id and api_hash:
+        print("[OK] TELETHON_API_ID и TELETHON_API_HASH заданы!")
+    else:
+        errors.append("[ERR] TELETHON_API_ID и/или TELETHON_API_HASH не заданы в .env или окружении!")
+
+    # 5. Проверяем зависимости (pip)
+    print("\n[PKG] Проверка зависимостей:")
     try:
-        import telegram  # noqa: F401
-        print("✅ python-telegram-bot установлен!")
+        import telethon  # noqa: F401
+        print("[OK] telethon установлен!")
     except ImportError:
-        warnings.append("⚠️ python-telegram-bot не найден. Выполните: pip install -r requirements.txt")
+        errors.append("[ERR] telethon не найден. Выполните: pip install -r requirements.txt")
 
     try:
         import flask  # noqa: F401
-        print("✅ Flask установлен!")
+        print("[OK] Flask установлен!")
     except ImportError:
-        warnings.append("⚠️ Flask не найден (нужен только для веб-дашборда).")
+        warnings.append("[WARN] Flask не найден (нужен только для веб-дашборда).")
 
     try:
         import psutil  # noqa: F401
-        print("✅ psutil установлен!")
+        print("[OK] psutil установлен!")
     except ImportError:
-        warnings.append("⚠️ psutil не найден (нужен для watchdog).")
+        warnings.append("[WARN] psutil не найден (нужен для watchdog).")
 
     # Итоговый вывод
     print("\n" + "=" * 50)
     if errors:
-        print(f"❌ ОШИБКИ ({len(errors)}):")
+        print(f"[ERR] ОШИБКИ ({len(errors)}):")
         for err in errors:
             print(f"   {err}")
         if warnings:
-            print(f"\n⚠️ ПРЕДУПРЕЖДЕНИЯ ({len(warnings)}):")
+            print(f"\n[WARN] ПРЕДУПРЕЖДЕНИЯ ({len(warnings)}):")
             for warn in warnings:
                 print(f"   {warn}")
-        print("\n👉 Исправьте ошибки и запустите снова!")
+        print("\n>>> Исправьте ошибки и запустите снова!")
         return 1
 
     if warnings and not errors:
-        print(f"✅ Всё готово к запуску! ({len(warnings)} предупреждений)")
+        print(f"[OK] Всё готово к запуску! ({len(warnings)} предупреждений)")
 
-    print("🚀 Запуск бота:")
+    print(">>> Запуск бота:")
     print("   python main.py")
     return 0
 

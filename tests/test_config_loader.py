@@ -24,3 +24,13 @@ def test_save_config_roundtrip(tmp_path):
     assert save_config(config, str(cfg_file)) is True
     loaded = load_config(str(cfg_file))
     assert loaded == config
+
+
+def test_save_config_preserves_file_on_encoding_failure(tmp_path):
+    cfg_file = tmp_path / "config.json"
+    previous_bytes = b'{"interval_hours": 3}'
+    cfg_file.write_bytes(previous_bytes)
+
+    assert save_config({"interval_hours": 5, "invalid": object()}, cfg_file) is False
+    assert cfg_file.read_bytes() == previous_bytes
+    assert list(tmp_path.iterdir()) == [cfg_file]

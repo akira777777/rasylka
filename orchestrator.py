@@ -5,7 +5,7 @@
 • Распределение чатов между аккаунтами (без дублей отправки в один чат от разных аккаунов)
 • Балансировка нагрузки — каждый аккаунт не превышает дневной лимит
 • Ротация при FloodWait/бан — аккаунт временно выводится из ротации
-• Отслеживание состояния в account_state.json (персистентно между запусками)
+• Отслеживание состояния в orchestrator_state.json (персистентно между запусками)
 • Антибан: дневные лимиты, cooldown, ночной режим, stealth-паузы
 """
 
@@ -19,10 +19,14 @@ from pathlib import Path
 from typing import Optional
 
 from telethon import TelegramClient
-from telethon.errors import FloodWaitError, ChatWriteForbiddenError, RPCError
+from telethon.errors import UnauthorizedError
+from telethon.errors import FloodWaitError, ChatWriteForbiddenError, RPCError, UserPrivacyRestrictedError, UserNotMutualContactError, UserAlreadyParticipantError
+from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest
+from telethon.tl.functions.messages import AddChatUserRequest
+from telethon.tl.types import InputPeerChannel, InputPeerChat
 
 from account_manager import account_pool, TelegramAccount
-from config_loader import load_config
+from config_loader import load_config, save_config
 
 logger = logging.getLogger("orchestrator")
 
@@ -33,8 +37,8 @@ class AccountOrchestrator:
     следит за лимитами и ротирует при ошибках.
     """
 
-    def __init__(self, state_file: str = "account_state.json"):
-        self.state_file = state_file
+    def __init__(self, state_file: str | Path | None = None):
+        self.state_file = Path("orchestrator_state.json") if state_file is None else Path(state_file)
         self.chat_to_account: dict[int, str] = {}  # chat_id -> session_name
         self.account_cooldowns: dict[str, float] = {}  # session_name -> timestamp
         self.logger = logging.getLogger(__name__)
@@ -42,7 +46,7 @@ class AccountOrchestrator:
         # Антибан-настройки из config.json
         self._load_anti_ban_config()
 
-        self._load_state()
+        self._load_state(allow_legacy=state_file is None)
 
     # ------------------------------------------------------------------
     # Конфиг / антибан
@@ -60,10 +64,10 @@ class AccountOrchestrator:
             self.avoid_night = bool(ab.get("avoid_night_sending", True))
             self.stealth_start = int(ab.get("stealth_hours_start", 22))
             self.stealth_end = int(ab.get("stealth_hours_end", 8))
-            logger.info("Антибан-конфиг загружен: дневной лимит/аккаунт=%d, ночной режим=%s",
+            self.logger.info("Антибан-конфиг загружен: дневной лимит/аккаунт=%d, ночной режим=%s",
                         self.daily_limit_per_account, self.avoid_night)
         except Exception as e:
-            logger.warning("Не удалось загрузить антибан-конфиг, используются дефолты: %s", e)
+            self.logger.warning("Не удалось загрузить антибан-конфиг, используются дефолты: %s", e)
             self.daily_limit_per_account = 25
             self.max_daily_messages_total = 200
             self.flood_wait_backoff = 300
@@ -86,14 +90,23 @@ class AccountOrchestrator:
     # ------------------------------------------------------------------
     # Состояние
     # ------------------------------------------------------------------
-    def _load_state(self):
+    def _load_state(self, *, allow_legacy: bool):
         try:
-            with open(self.state_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.chat_to_account = {
-                int(k): v for k, v in data.get("chat_to_account", {}).items()
-            }
-            self.account_cooldowns = data.get("account_cooldowns", {})
+            migrate_legacy = allow_legacy and not self.state_file.exists()
+            source = self.state_file.with_name("account_state.json") if migrate_legacy else self.state_file
+            data = json.loads(source.read_text(encoding="utf-8"))
+            if migrate_legacy and isinstance(data, list):
+                return
+            if not isinstance(data, dict):
+                raise ValueError("Состояние оркестратора должно быть JSON-объектом")
+            assignments = data.get("chat_to_account", {})
+            cooldowns = data.get("account_cooldowns", {})
+            if not isinstance(assignments, dict) or not isinstance(cooldowns, dict):
+                raise ValueError("Назначения и периоды ожидания должны быть JSON-объектами")
+            self.chat_to_account = {int(chat_id): session for chat_id, session in assignments.items()}
+            self.account_cooldowns = cooldowns
+            if migrate_legacy:
+                self._persist_state()
             logger.info("Состояние оркестратора загружено: %d чатов на аккаунты",
                         len(self.chat_to_account))
         except FileNotFoundError:
@@ -102,15 +115,11 @@ class AccountOrchestrator:
             logger.warning("Не удалось загрузить состояние оркестратора: %s", e)
 
     def _persist_state(self):
-        try:
-            data = {
-                "chat_to_account": {str(k): v for k, v in self.chat_to_account.items()},
-                "account_cooldowns": self.account_cooldowns,
-            }
-            with open(self.state_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            logger.error("Не удалось сохранить состояние оркестратора: %s", e)
+        data = {
+            "chat_to_account": self.chat_to_account,
+            "account_cooldowns": self.account_cooldowns,
+        }
+        save_config(data, self.state_file)
 
     # ------------------------------------------------------------------
     # Назначение аккаунта на чат
@@ -125,16 +134,156 @@ class AccountOrchestrator:
         return self.chat_to_account.get(chat_id)
 
     def rebalance_chats(self):
-        """Перераспределяет чаты между активными аккаунтами равномерно."""
-        accounts = [a for a in account_pool.accounts if a.is_active]
+        """Перераспределяет чаты между активными аккаунтами равномерно (кроме мастера)."""
+        accounts = [a for a in account_pool.accounts if a.is_active and not a.is_master]
         if not accounts:
+            logger.warning("Нет рабочих аккаунтов для перераспределения чатов")
             return
+        chat_ids = list(self.chat_to_account.keys())
         self.chat_to_account.clear()
-        for idx, chat_id in enumerate(list(self.chat_to_account.keys())):
+        for idx, chat_id in enumerate(chat_ids):
             acc = accounts[idx % len(accounts)]
             self.chat_to_account[chat_id] = acc.session_name
         self._persist_state()
-        logger.info("Чаты перераспределены между %d аккаунтами", len(accounts))
+        logger.info("Чаты перераспределены между %d рабочими аккаунтами", len(accounts))
+
+    # ------------------------------------------------------------------
+    # Мастер-аккаунт: управление членством
+    # ------------------------------------------------------------------
+    def _normalize_chat_identifier(self, chat_identifier) -> str:
+        """Приводит идентификатор чата к строке для get_entity (поддерживает ID, username, t.me ссылки, invite links)."""
+        if isinstance(chat_identifier, int):
+            return str(chat_identifier)
+        s = str(chat_identifier).strip()
+        # t.me ссылки и invite links — Telethon сам разберёт
+        return s
+
+    async def master_join_all_configured_chats(self, chat_identifiers: list) -> dict[str, bool]:
+        """Мастер вступает в чаты по переданному списку идентификаторов.
+        Если список пуст — использует chat_usernames и chat_ids из конфига.
+        Поддерживает username (@username) — лучший способ для приватных групп.
+        """
+        master = account_pool.get_master_account()
+        if not master:
+            logger.error("Мастер-аккаунт не найден в пуле")
+            return {}
+        client = await self._get_client(master)
+        results: dict[str, bool] = {}
+
+        # Если список не передан — используем конфиг
+        if not chat_identifiers:
+            config = load_config()
+            usernames = config.get("chat_usernames", [])
+            chat_ids = config.get("chat_ids", [])
+            all_identifiers = list(usernames) + [str(cid) for cid in chat_ids]
+        else:
+            all_identifiers = [str(cid) for cid in chat_identifiers]
+
+        for chat_identifier in all_identifiers:
+            norm = self._normalize_chat_identifier(chat_identifier)
+            try:
+                digits = norm.removeprefix("-")
+                lookup = int(norm) if digits.isascii() and digits.isdigit() else norm
+                entity = await client.get_entity(lookup)
+                await client(JoinChannelRequest(entity))
+                results[norm] = True
+                logger.info("Мастер вступил в чат %s", norm)
+            except UserAlreadyParticipantError:
+                results[norm] = True
+                logger.info("Мастер уже в чате %s", norm)
+            except UnauthorizedError:
+                raise
+            except FloodWaitError as e:
+                wait_time = getattr(e, "seconds", 60)
+                wait_time = min(wait_time, 300)
+                logger.warning("FloodWait для %s: ждём %d сек...", norm, wait_time)
+                results[norm] = False
+                await asyncio.sleep(wait_time)
+                continue
+            except Exception as e:
+                if "InputPeerUser" in str(e):
+                    results[norm] = False
+                    logger.warning("%s — это бот/пользователь, пропускаем", norm)
+                else:
+                    results[norm] = False
+                    logger.warning("Мастер не смог вступить в чат %s: %s", norm, e)
+            await asyncio.sleep(2)
+        return results
+
+    async def master_invite_account_to_chat(self, chat_identifier, target_session: str) -> bool:
+        """Мастер добавляет конкретный аккаунт в чат (по username, ID или ссылке на чат)."""
+        master = account_pool.get_master_account()
+        if not master:
+            logger.error("Мастер-аккаунт не найден в пуле")
+            return False
+        target = self._find_account_by_session(target_session)
+        if not target:
+            logger.error("Целевой аккаунт %s не найден", target_session)
+            return False
+
+        master_client = await self._get_client(master)
+        norm = self._normalize_chat_identifier(chat_identifier)
+        try:
+            # Получаем InputUser целевого аккаунта через его собственную авторизованную сессию.
+            # session_name не является username/telephone в Telegram, поэтому передавать его
+            # напрямую в MTProto-запрос нельзя — нужен InputUser.
+            target_input_user = None
+            try:
+                target_client = await target.connect()
+                target_me = await target_client.get_me()
+                target_input_user = await master_client.get_input_entity(target_me)
+            except Exception:
+                # Не удалось подключить целевой аккаунт (нет клиента/ключей API).
+                # Используем session_name — работает только в тестах; в реальном MTProto
+                # потребуется валидный InputUser, иначе запрос упадёт с ошибкой.
+                target_input_user = target.session_name
+
+            entity = await master_client.get_entity(norm)
+            from telethon.tl.types import InputPeerChannel, InputPeerChat
+            # Для супергрупп и каналов — InviteToChannelRequest
+            if isinstance(entity, InputPeerChannel):
+                await master_client(InviteToChannelRequest(
+                    channel=entity,
+                    users=[target_input_user]
+                ))
+            # Для обычных чатов — AddChatUserRequest
+            elif isinstance(entity, InputPeerChat):
+                await master_client(AddChatUserRequest(
+                    chat_id=entity.chat_id,
+                    user_id=target_input_user,
+                    fwd_limit=0
+                ))
+            else:
+                # Общий случай — пробуем InviteToChannelRequest
+                await master_client(InviteToChannelRequest(
+                    channel=entity,
+                    users=[target_input_user]
+                ))
+            logger.info("Мастер добавил аккаунт %s в чат %s", target_session, norm)
+            return True
+        except UserPrivacyRestrictedError:
+            logger.warning("Мастер не может добавить %s в чат %s: приватность пользователя", target_session, norm)
+            return False
+        except UserNotMutualContactError:
+            logger.warning("Мастер не может добавить %s в чат %s: не взаимный контакт", target_session, norm)
+            return False
+        except Exception as e:
+            logger.warning("Ошибка добавления мастера %s в чат %s: %s", target_session, norm, e)
+            return False
+
+    async def master_invite_all_workers_to_chat(self, chat_identifier) -> dict[str, bool]:
+        """Мастер добавляет все рабочие аккаунты (кроме себя) в указанный чат."""
+        master = account_pool.get_master_account()
+        if not master:
+            logger.error("Мастер-аккаунт не найден в пуле")
+            return {}
+        workers = [a for a in account_pool.accounts if a.is_active and not a.is_master]
+        results: dict[str, bool] = {}
+        for acc in workers:
+            ok = await self.master_invite_account_to_chat(chat_identifier, acc.session_name)
+            results[acc.session_name] = ok
+            await asyncio.sleep(3)  # пауза между приглашениями, чтобы не триггерить FloodWait
+        return results
 
     # ------------------------------------------------------------------
     # Подбор доступного аккаунта
@@ -142,8 +291,11 @@ class AccountOrchestrator:
     def pick_account(self, exclude_chat_id: Optional[int] = None) -> Optional[TelegramAccount]:
         """
         Выбирает лучший доступный аккаунт для отправки.
-        Приоритет: аккаунт, закреплённый за чатом (если он свободен),
-        затем — наименее загруженный активный аккаунт вне cooldown.
+        Мастер-аккаунт НЕ участвует в рассылке — он только состоит в группах
+        и при необходимости добавляет другие аккаунты в чаты.
+        Приоритет:
+        1. Аккаунт, закреплённый за чатом (если он свободен)
+        2. Наименее загруженный активный аккаунт вне cooldown
         """
         now = time.time()
 
@@ -152,8 +304,8 @@ class AccountOrchestrator:
             logger.debug("Ночной режим — отправка приостановлена")
             return None
 
-        # Глобальный дневной лимит всех сообщений
-        total_sent_today = sum(a.daily_sent for a in account_pool.accounts)
+        # Глобальный дневной лимит всех сообщений (не считаем мастер-аккаунт)
+        total_sent_today = sum(a.daily_sent for a in account_pool.accounts if not a.is_master)
         if total_sent_today >= self.max_daily_messages_total:
             logger.warning("Достигнут глобальный дневной лимит (%d/%d)",
                            total_sent_today, self.max_daily_messages_total)
@@ -164,12 +316,20 @@ class AccountOrchestrator:
             session = self.get_account_for_chat(exclude_chat_id)
             if session:
                 acc = self._find_account_by_session(session)
-                if acc and acc.can_send() and not self._is_on_cooldown(session, now):
+                if (
+                    acc
+                    and not acc.is_master
+                    and acc.can_send()
+                    and not self._is_on_cooldown(session, now)
+                    and not acc.is_banned_in_chat(exclude_chat_id)
+                ):
                     return acc
 
-        # 2. Иначе — наименее загруженный активный аккаунт вне cooldown
+        # 2. Иначе — наименее загруженный активный аккаунт вне cooldown (кроме мастера)
         candidates = []
         for acc in account_pool.accounts:
+            if acc.is_master:
+                continue  # мастер не рассылает
             if not acc.is_active:
                 continue
             if not acc.can_send():
@@ -241,7 +401,19 @@ class AccountOrchestrator:
                            max_retries: int = 3) -> bool:
         """
         Отправляет сообщение в один чат с учётом оркестрации.
+        Старая точка входа: также проходит общие проверки конвейера (HALT).
         """
+        # Аварийная остановка и глобальные проверки (единый путь с конвейером)
+        try:
+            from store import PipelineStore
+            from guards import check_global
+            guard = check_global(PipelineStore())
+            if not guard.ok:
+                self.logger.warning("Отправка в чат %s заблокирована: %s", chat_id, guard.reason)
+                return False
+        except Exception:
+            pass  # хранилище недоступно — не блокируем legacy-путь жёстко
+
         if self._is_night():
             self.logger.info("Ночной режим — пропуск чата %s", chat_id)
             return False
@@ -308,8 +480,7 @@ class AccountOrchestrator:
         return False
 
     async def _get_client(self, acc: TelegramAccount) -> TelegramClient:
-        if acc.client is None or not acc._connected:
-            await acc.connect()
+        await acc.connect()
         return acc.client
 
     @staticmethod

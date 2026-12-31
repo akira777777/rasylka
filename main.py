@@ -34,7 +34,7 @@ load_env_file()
 
 from config_loader import load_config, setup_logging  # noqa: E402
 from account_manager import account_pool  # noqa: E402
-from broadcast_engine import BroadcastEngine  # noqa: E402
+from orchestrator import orchestrator  # noqa: E402
 
 try:
     from telethon import TelegramClient  # noqa: F401
@@ -91,10 +91,60 @@ def load_sessions_into_pool(config):
     logger.info("В пул загружено аккаунтов: %d", len(account_pool.accounts))
 
 
+async def _pipeline_mode(live: bool):
+    """Режим конвейера: воркер очереди с dry-run по умолчанию.
+
+    Реальная отправка — только при BROADCAST_LIVE=1 (отдельная команда оператора).
+    """
+    from store import PipelineStore
+    from sender import run_queue
+
+    store = PipelineStore()
+    logger.info("Режим конвейера. Отправка: %s", "LIVE (BROADCAST_LIVE=1)" if live else "DRY-RUN")
+
+    async def client_provider(session_name: str):
+        if not live:
+            return None
+        if not account_pool.accounts:
+            load_sessions_into_pool(load_config())
+        acc = next((a for a in account_pool.accounts if a.session_name == session_name), None)
+        if acc is None:
+            # Пул мог загрузиться из старого состояния — перечитываем sessions/
+            account_pool.discover_sessions()
+            acc = next((a for a in account_pool.accounts if a.session_name == session_name), None)
+        if acc is None:
+            logger.error("Аккаунт %s не найден в пуле — задание останется в очереди", session_name)
+            return None
+        await acc.connect()
+        return acc.client
+
+    while not STOP_EVENT.is_set():
+        if store.is_halted():
+            logger.warning("Аварийная остановка (HALT) — цикл приостановлен")
+            await asyncio.sleep(30)
+            continue
+        processed = await run_queue(store, client_provider, live=live,
+                                    poll_seconds=5, stop_check=STOP_EVENT.is_set)
+        if processed:
+            logger.info("За цикл обработано заданий: %d", processed)
+        # Пауза между проходами очереди
+        slept = 0
+        while slept < 60 and not STOP_EVENT.is_set():
+            await asyncio.sleep(5)
+            slept += 5
+
+
 async def main_async():
+    live = os.getenv("BROADCAST_LIVE", "").strip() == "1"
     logger.info("=" * 50)
     logger.info("Запуск Telegram Broadcast Bot v4.0 (Multi-Account Telethon)")
+    logger.info("Режим: %s", "LIVE" if live else "DRY-RUN (реальная отправка выключена)")
     logger.info("=" * 50)
+
+    if not live:
+        # Dry-run по умолчанию: конвейер без обращения к Telegram
+        await _pipeline_mode(live=False)
+        return
 
     pid = os.getpid()
     write_pid(pid)
@@ -126,8 +176,6 @@ async def main_async():
         media_filename = config.get("media_filename", None)
         interval_hours = float(config.get("interval_hours", 3))
 
-        engine = BroadcastEngine(config, chat_ids)
-
         logger.info(
             "Конфигурация: чаты=%d, интервал=%.1f ч, stealth=%s, аккаунты=%d, медиа=%s",
             len(chat_ids), interval_hours, config.get("stealth_mode", False),
@@ -137,19 +185,27 @@ async def main_async():
         while not STOP_EVENT.is_set():
             logger.info("Начинаем цикл рассылки (%d чатов, %d аккаунтов)...",
                         len(chat_ids), len(account_pool.accounts))
-            results = await engine.broadcast_all(
-                message,
-                media_path=media_path,
-                media_filename=media_filename,
-            )
+            ok_count = 0
+            for chat_id in chat_ids:
+                if STOP_EVENT.is_set():
+                    break
+                success = await orchestrator.send_to_chat(
+                    chat_id, message,
+                    media_path=media_path,
+                    media_filename=media_filename,
+                    max_retries=int(config.get("max_retries", 2)),
+                )
+                if success:
+                    ok_count += 1
 
-            ok_count = sum(1 for v in results.values() if v)
             logger.info("Цикл завершён: успешно %d из %d.", ok_count, len(chat_ids))
 
             for s in account_pool.get_stats():
+                master_mark = " [МАСТЕР]" if s.get("is_master") else ""
                 logger.debug(
-                    "Аккаунт %s: активен=%s, отправлено=%d/%d, ошибок=%d",
-                    s["name"], s["is_active"], s["daily_sent"], s["daily_limit"], s["failure_count"],
+                    "Аккаунт %s%s: активен=%s, отправлено=%d/%d, ошибок=%d",
+                    s["name"], master_mark, s["is_active"], s["daily_sent"],
+                    s["daily_limit"], s["failure_count"],
                 )
 
             if STOP_EVENT.is_set():
@@ -174,7 +230,7 @@ async def main_async():
         logger.exception("Критическая ошибка при запуске бота: %s", e)
     finally:
         try:
-            await engine.disconnect_all()
+            await orchestrator.disconnect_all()
         except Exception:
             pass
         remove_pid()

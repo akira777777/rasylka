@@ -1,9 +1,11 @@
-# 🚀 Быстрый старт (v2.0 Enhanced)
+# 🚀 Быстрый старт (Telethon Multi-Account)
 
 ## ⚠️ Безопасность — сначала!
-Никогда не коммитьте реальные токены в репозиторий. Все секреты вынесены в переменные окружения и файл `.env`.
+
+Никогда не коммитьте реальные секреты в репозиторий. Все секреты вынесены в переменные окружения и файл `.env`.
 
 ### 1. Подготовьте `.env`
+
 Скопируйте `.env.example` в `.env` и заполните реальными значениями:
 
 ```bash
@@ -12,33 +14,79 @@ copy .env.example .env
 
 Отредактируйте `.env`:
 ```
-BOT_TOKEN=1234567890:AAYourRealTokenFromBotFather
-BACKUP_TOKENS=token1,token2
-API_ID=1234567
-API_HASH=yourapihashfrommytelegramorg
+TELETHON_API_ID=1234567
+TELETHON_API_HASH=yourapihashfrommytelegramorg
+# Опционально: токен для защиты API веб-дашборда (X-API-Key или Bearer)
+WEB_ADMIN_TOKEN=your_secure_random_token_here
 ```
 
-### 2. Получите токен от @BotFather
-1. Откройте Telegram → найдите @BotFather
-2. Напишите `/start newbot` и следуйте инструкциям
-3. Скопируйте токен (пример: `1234567890:AAGfTcVXjRnZkqPwLmNpOaBxYzCvDgEhI`)
-4. Вставьте его в `BOT_TOKEN` в файле `.env`
+**Получите API_ID и API_HASH на https://my.telegram.org** (раздел "API development tools").
+
+### 2. Создайте .session файлы для каждого аккаунта
+
+Для каждого аккаунта, который будет участвовать в рассылке, создайте .session файл:
+
+```bash
+# Мастер-аккаунт (управляет членством в чатах, не рассылает)
+python -c "
+from telethon import TelegramClient
+import os, asyncio
+c = TelegramClient('tg_session', int(os.getenv('TELETHON_API_ID')), os.getenv('TELETHON_API_HASH'))
+asyncio.run(c.start())
+print('Master session created: tg_session.session')
+"
+```
+
+```bash
+# Рабочий аккаунт №1 (рассылает сообщения)
+python -c "
+from telethon import TelegramClient
+import os, asyncio
+c = TelegramClient('worker1', int(os.getenv('TELETHON_API_ID')), os.getenv('TELETHON_API_HASH'))
+asyncio.run(c.start())
+print('Worker session created: worker1.session')
+"
+```
+
+```bash
+# Рабочий аккаунт №2 (рассылает сообщения)
+python -c "
+from telethon import TelegramClient
+import os, asyncio
+c = TelegramClient('worker2', int(os.getenv('TELETHON_API_ID')), os.getenv('TELETHON_API_HASH'))
+asyncio.run(c.start())
+print('Worker session created: worker2.session')
+"
+```
+
+> **Важно:** При первом запуске Telethon запросит номер телефона и код из Telegram. Вводите их в консоли. Сессия сохранится в `.session` файл.
 
 ### 3. Получите ID групп от @getmyidbot
+
 1. Откройте Telegram → найдите @getmyidbot
 2. Нажмите «Get User Info» → выберите ваши группы/каналы
-3. Скопируйте ID (например: `-100123456789` или `123456789`)
+3. Скопируйте ID (например: `-100123456789`)
 4. Вставьте их в массив `chat_ids` в `config.json`
 
 ### 4. (Опционально) Добавьте медиафайлы
-Положите картинки в папку `content/` (PNG/JPG). Укажите имя файла в `config.json` → `media_filename`.
+
+Положите картинки/PDF в папку `content/` (PNG/JPG/PDF). Укажите имя файла в `config.json` → `media_filename`.
 
 ### 5. Проверьте конфигурацию
+
 ```bash
 python test_config.py
 ```
 
+Должно показать:
+- `[OK] config.json загружен корректно!`
+- `[OK] Чаты для рассылки найдены (N шт.)`
+- `[OK] Найдено N .session файлов`
+- `[OK] TELETHON_API_ID и TELETHON_API_HASH заданы!`
+- `[OK] telethon установлен!`
+
 ### 6. Запустите бота
+
 **Вариант А — один терминал (просто):**
 ```bash
 python main.py
@@ -59,6 +107,7 @@ python web_manager.py
 ```
 
 ### 7. Запустите тесты
+
 ```bash
 python -m pytest tests/
 ```
@@ -69,16 +118,24 @@ python -m pytest tests/
 
 | Ключ | Описание | Пример |
 |------|----------|--------|
-| `interval_hours` | Интервал между рассылками (часы) | `3` |
+| `interval_hours` | Интервал между рассылками (часы) | `4` |
 | `main_message` | Текст сообщения для рассылки | `"Привет!"` |
-| `backup_tokens` | Резервные токены для failover | `[]` |
-| `chat_ids` | Список ID чатов для рассылки | `["-100123456789"]` |
+| `chat_ids` | Список ID чатов для рассылки | `[-100123456789]` |
 | `stealth_mode` | Случайные задержки между сообщениями | `true` |
-| `pause_between_messages` | Пауза между сообщениями (сек) | `1.0` |
+| `pause_between_messages` | Пауза между сообщениями (сек) | `2` |
 | `max_retries` | Максимум попыток отправки в чат | `3` |
+| `max_concurrent` | Макс. параллельных отправок | `1` |
 | `media_path` | Папка с медиафайлами | `"./content/"` |
 | `media_filename` | Имя файла медиа | `"sample_image.jpg"` |
-| `state_file` | Файл для хранения состояния сбоев | `"broadcast_state.json"` |
+| `master_session` | Имя мастер-сессии (без .session) | `"tg_session"` |
+| `session_pattern` | Паттерн для поиска сессий | `"*.session"` |
+| `anti_ban.daily_limit_per_account` | Дневной лимит на аккаунт | `25` |
+| `anti_ban.max_daily_messages_total` | Глобальный дневной лимит | `200` |
+| `anti_ban.flood_wait_backoff_seconds` | Бэкофф при FloodWait (сек) | `300` |
+| `anti_ban.account_cooldown_seconds` | Cooldown аккаунта при ошибке (сек) | `600` |
+| `anti_ban.avoid_night_sending` | Избегать ночное время | `true` |
+| `anti_ban.stealth_hours_start` | Начало ночного режима (час) | `22` |
+| `anti_ban.stealth_hours_end` | Конец ночного режима (час) | `8` |
 
 ---
 
@@ -86,7 +143,27 @@ python -m pytest tests/
 
 | Симптом | Решение |
 |---------|---------|
-| `bot_token.txt не найден` | Создайте `.env` с `BOT_TOKEN` или положите токен в `bot_token.txt` |
+| `TELETHON_API_ID не заданы` | Заполните `.env` с `TELETHON_API_ID` и `TELETHON_API_HASH` |
+| `.session файлы не найдены` | Создайте их через Telethon (см. п.2 выше) |
 | `chat_ids пуст` | Добавьте реальные ID групп в `config.json` |
 | Ошибка импорта `flask` / `psutil` | `pip install -r requirements.txt` |
-| Тесты не проходят | Убедитесь, что установили `pytest` (`pip install -r requirements.txt`) |
+| Тесты не проходят | Убедитесь, что установили зависимости (`pip install -r requirements.txt`) |
+| `config.json не найден` | Проверьте, что файл существует и валиден JSON |
+
+---
+
+## 🔧 Полезные команды
+
+```bash
+# Поиск сербских чатов (Белград/Нови-Сад) и добавление в config.json
+python serbian_discovery.py
+
+# Резолвинг юзернеймов в chat_id
+python resolver_agent.py
+
+# Проверка конфигурации
+python test_config.py
+
+# Запуск с watchdog (рекомендуется для продакшена)
+python watchdog_enhanced.py & python main.py
+```

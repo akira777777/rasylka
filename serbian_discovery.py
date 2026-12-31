@@ -91,36 +91,90 @@ class SerbianDiscovery:
         return results
 
     async def discover_all(self, limit_per_keyword: int = 10) -> list[dict]:
-        """Поиск по всем сербским ключевым словам."""
+        """Поиск по ключевым словам с учётом конфига discovery и исключений.
+
+        Конфиг (секция "discovery" в config.json):
+        • keywords — список ключевых слов (переопределяет SERBIAN_KEYWORDS);
+        • exclusions — подстроки, исключающие площадки (название/юзернейм);
+        • topic/geography/language — записываются в основание релевантности.
+        """
+        try:
+            dcfg = load_config().get("discovery", {}) or {}
+        except Exception:
+            dcfg = {}
+        keywords = dcfg.get("keywords") or SERBIAN_KEYWORDS
+        exclusions = [str(x).lower() for x in (dcfg.get("exclusions") or [])]
+        basis_parts = []
+        if dcfg.get("topic"):
+            basis_parts.append(f"тема: {dcfg['topic']}")
+        if dcfg.get("geography"):
+            basis_parts.append(f"гео: {dcfg['geography']}")
+        if dcfg.get("language"):
+            basis_parts.append(f"язык: {dcfg['language']}")
+
         found: dict[int, dict] = {}
-        for keyword in SERBIAN_KEYWORDS:
+        for keyword in keywords:
             results = await self.search_chats(keyword, limit=limit_per_keyword)
             for r in results:
+                hay = f"{r.get('title','')} {r.get('username','')}".lower()
+                if any(ex and ex in hay for ex in exclusions):
+                    continue  # исключение оператора
                 found[r["chat_id"]] = r
             # Пауза между запросами, чтобы не триггерить FloodWait
             await asyncio.sleep(random.uniform(2, 5))
-        return list(found.values())
+        results_list = list(found.values())
+        for r in results_list:
+            r["relevance_basis"] = "; ".join(basis_parts) if basis_parts else "поиск по ключевым словам"
+        return results_list
+
+    async def save_as_candidates(self, chats: list[dict], source: str = "serbian-discovery",
+                                 relevance_basis: str = "") -> int:
+        """Сохраняет найденные чаты как КАНДИДАТОВ в data/candidates.json.
+
+        Поиск НЕ добавляет чаты в config.json/chat_ids и НЕ ставит их в очередь:
+        вступление, сбор участников и публикация требуют явного решения оператора
+        (разрешение администратора + утверждение кампании).
+        """
+        from store import PipelineStore
+
+        store = PipelineStore()
+        basis = relevance_basis or f"поиск по ключевым словам: {', '.join(SERBIAN_KEYWORDS[:6])}..."
+        added = store.add_candidates(chats, source=source, relevance_basis=basis)
+        if added:
+            logger.info("✅ Сохранено %d новых кандидатов (решение об отправке — за оператором)", len(added))
+        else:
+            logger.info("Все найденные чаты уже есть среди кандидатов")
+        return len(added)
 
     async def save_to_config(self, chats: list[dict], config_path: str = "config.json") -> int:
-        """Добавляет найденные чаты в config.json (без дублей)."""
-        config = load_config(config_path)
-        existing = set(str(x) for x in config.get("chat_ids", []))
-        added = 0
+        """УСТАРЕЛО: сохранение найденных чатов прямо в config.json запрещено.
 
+        Теперь поиск только создаёт карточки-кандидаты. Метод оставлен для
+        совместимости старых вызовов и делегирует save_as_candidates.
+        """
+        logger.warning("save_to_config устарел — найденные чаты сохраняются как кандидаты")
+        return await self.save_as_candidates(chats)
+
+    async def join_all_accounts_to_chats(self, chats: list[dict]) -> dict[str, bool]:
+        """Заставляет все активные аккаунты из пула вступить в найденные чаты."""
+        from account_manager import account_pool
+
+        identifiers = []
         for chat in chats:
             cid = chat["chat_id"]
-            if str(cid) not in existing:
-                config.setdefault("chat_ids", []).append(cid)
-                existing.add(str(cid))
-                added += 1
-                logger.info("Добавлен чат: %s (ID %s)", chat["title"], cid)
+            username = chat.get("username")
+            if username:
+                identifiers.append(username)
+            else:
+                identifiers.append(cid)
 
-        if added > 0:
-            save_config(config, config_path)
-            logger.info("✅ Добавлено %d новых сербских чатов в config.json", added)
-        else:
-            logger.info("Все найденные чаты уже есть в config.json")
-        return added
+        if not identifiers:
+            logger.warning("Нет чатов для вступления")
+            return {}
+
+        logger.info("Присоединяем все аккаунты к %d чатам...", len(identifiers))
+        results = await account_pool.join_all_chats(identifiers)
+        return results
 
 
 async def main():

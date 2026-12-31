@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -6,18 +7,31 @@ from pathlib import Path
 from typing import Optional
 
 from telethon import TelegramClient
+from telethon.errors import FloodWaitError, RPCError, UserAlreadyParticipantError
+from telethon.tl.functions.channels import JoinChannelRequest
 
 from config_loader import load_config
+
+logger = logging.getLogger(__name__)
+
+
+def _get_telethon_api_id() -> int:
+    return int(os.getenv("TELETHON_API_ID") or os.getenv("API_ID") or "0")
+
+
+def _get_telethon_api_hash() -> str:
+    return os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH") or ""
 
 
 class TelegramAccount:
     """Один клиентский аккаунт Telegram с сессией и отслеживанием состояния."""
 
-    def __init__(self, session_name: str, session_file: str, name: str = "", daily_limit: int = 30):
+    def __init__(self, session_name: str, session_file: str, name: str = "", daily_limit: int = 30, is_master: bool = False):
         self.session_name = session_name
         self.session_file = session_file
         self.name = name or f"Acc {session_name}"
         self.daily_limit = daily_limit
+        self.is_master = is_master
         self.is_active = True
         self.failure_count = 0
         self.last_error_at: Optional[float] = None
@@ -26,6 +40,7 @@ class TelegramAccount:
         self.banned_in_chats: set = set()
         self.client: Optional[TelegramClient] = None
         self._connected = False
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
 
     def reset_daily_if_needed(self):
         now = time.time()
@@ -59,18 +74,74 @@ class TelegramAccount:
         return chat_id in self.banned_in_chats
 
     async def connect(self):
+        loop = asyncio.get_running_loop()
+        if self._client_loop is not None and self._client_loop is not loop:
+            if not self._client_loop.is_closed():
+                raise RuntimeError("Сессия уже используется другой операцией.")
+            self.client = None
+            self._connected = False
+            self._client_loop = None
         if self._connected and self.client:
             return
-        api_id = int(os.getenv("TELETHON_API_ID", "0") or "0")
-        api_hash = os.getenv("TELETHON_API_HASH", "") or ""
-        self.client = TelegramClient(self.session_name, api_id, api_hash)
-        await self.client.connect()
+        api_id = _get_telethon_api_id()
+        api_hash = _get_telethon_api_hash()
+        if not api_id or not api_hash:
+            raise RuntimeError(f"TELETHON_API_ID/API_HASH не заданы для аккаунта {self.session_name}")
+        # Telethon ищет сессию по пути без расширения; если путь к .session
+        # неизвестен — используем имя сессии (обратная совместимость).
+        if self.session_file:
+            session_id = str(Path(self.session_file).with_suffix(""))
+        else:
+            session_id = self.session_name
+        self.client = TelegramClient(session_id, api_id, api_hash)
+        self._client_loop = loop
+        try:
+            await self.client.connect()
+        except (Exception, asyncio.CancelledError):
+            try:
+                await self.disconnect()
+            except Exception:
+                logger.exception("Не удалось закрыть соединение после ошибки подключения")
+            raise
         self._connected = True
+        logger.info("Аккаунт %s подключён (master=%s)", self.name, self.is_master)
+
+    async def join_chat(self, chat_identifier) -> bool:
+        """Вступить в чат/группу/канал по username, ссылке или числовому ID."""
+        client = await self._get_client_for_join()
+        try:
+            entity = await client.get_entity(chat_identifier)
+            await client(JoinChannelRequest(entity))
+            logger.info("%s вступил в чат %s", self.name, chat_identifier)
+            return True
+        except UserAlreadyParticipantError:
+            logger.info("%s уже является участником чата %s", self.name, chat_identifier)
+            return True
+        except FloodWaitError as e:
+            wait = getattr(e, "seconds", 60)
+            logger.warning("FloodWait при вступлении %s в %s: ждём %d сек", self.name, chat_identifier, wait)
+            return False
+        except RPCError as e:
+            logger.warning("RPC ошибка при вступлении %s в %s: %s", self.name, chat_identifier, e)
+            return False
+        except Exception as e:
+            logger.error("Ошибка вступления %s в чат %s: %s", self.name, chat_identifier, e)
+            return False
+
+    async def _get_client_for_join(self):
+        await self.connect()
+        return self.client
 
     async def disconnect(self):
-        if self.client and self._connected:
-            await self.client.disconnect()
+        if self._client_loop is not None and self._client_loop is not asyncio.get_running_loop():
+            return
+        try:
+            if self.client:
+                await self.client.disconnect()
+        finally:
+            self.client = None
             self._connected = False
+            self._client_loop = None
 
     def __repr__(self):
         return f"TelegramAccount(name={self.name}, active={self.is_active}, sent={self.daily_sent}/{self.daily_limit})"
@@ -79,14 +150,14 @@ class TelegramAccount:
 class AccountPool:
     """Пул клиентских аккаунтов Telethon с балансировкой нагрузки и ротацией."""
 
-    def __init__(self, sessions_dir=".", state_file="account_state.json"):
+    def __init__(self, sessions_dir="sessions", state_file="account_state.json"):
         self.sessions_dir = sessions_dir
         self.state_file = state_file
         self.accounts: list[TelegramAccount] = []
         self.logger = logging.getLogger(__name__)
         self._load_state()
 
-    def add_account(self, session_name: str, session_file: str, name: str = "", daily_limit: int = 30):
+    def add_account(self, session_name: str, session_file: str, name: str = "", daily_limit: int = 30, is_master: bool = False):
         for acc in self.accounts:
             if acc.session_name == session_name:
                 return
@@ -95,9 +166,10 @@ class AccountPool:
             session_file=session_file,
             name=name,
             daily_limit=daily_limit,
+            is_master=is_master,
         )
         self.accounts.append(acc)
-        self.logger.info("Добавлен аккаунт %s (сессия: %s)", name or session_name, session_file)
+        self.logger.info("Добавлен аккаунт %s (сессия: %s, master=%s)", name or session_name, session_file, is_master)
 
     def get_available_account(self, exclude_chat_id: Optional[int] = None) -> Optional[TelegramAccount]:
         candidates = [
@@ -146,6 +218,7 @@ class AccountPool:
             {
                 "name": acc.name,
                 "session": acc.session_name,
+                "is_master": acc.is_master,
                 "is_active": acc.is_active,
                 "failure_count": acc.failure_count,
                 "daily_sent": acc.daily_sent,
@@ -155,22 +228,62 @@ class AccountPool:
             for acc in self.accounts
         ]
 
+    def get_master_account(self) -> Optional[TelegramAccount]:
+        """Возвращает главный (мастер) аккаунт, если он есть в пуле."""
+        for acc in self.accounts:
+            if acc.is_master:
+                return acc
+        return None
+
+    async def join_all_chats(self, chat_identifiers: list) -> dict[str, bool]:
+        """Заставляет все активные аккаунты вступить в список чатов."""
+        results: dict[str, bool] = {}
+        for acc in self.accounts:
+            if not acc.is_active:
+                continue
+            for chat_id in chat_identifiers:
+                ok = await acc.join_chat(chat_id)
+                results[f"{acc.session_name}:{chat_id}"] = ok
+                # Пауза между вступлениями, чтобы не триггерить FloodWait
+                await asyncio.sleep(2)
+        return results
+
     def discover_sessions(self, pattern="*.session"):
         # Читаем дневной лимит из антибан-конфига
+        config = load_config()
         try:
-            config = load_config()
             daily_limit = int(config.get("anti_ban", {}).get("daily_limit_per_account", 30))
         except Exception:
             daily_limit = 30
 
-        session_files = list(Path(self.sessions_dir).glob(pattern))
+        master_session = config.get("master_session", "tg_session")
+        # Сессии хранятся в отдельном каталоге sessions/ (вне Git, с ограниченным ACL).
+        # Для обратной совместимости, если каталога нет, ищем в корне проекта.
+        sessions_dir = config.get("sessions_dir", self.sessions_dir)
+        search_dir = Path(sessions_dir)
+        if not search_dir.is_dir():
+            search_dir = Path(self.sessions_dir)
+        if not search_dir.is_dir():
+            search_dir = Path(".")
+        session_files = [
+            sf for sf in search_dir.glob(pattern)
+            if "damaged" not in sf.parts  # повреждённые сессии не загружаем
+        ]
+        accounts_by_session = {account.session_name: account for account in self.accounts}
         for sf in session_files:
             session_name = sf.stem
+            is_master = (session_name == master_session)
+            existing = accounts_by_session.get(session_name)
+            if existing is not None:
+                existing.session_file = str(sf)
+                existing.is_master = is_master
+                continue
             self.add_account(
                 session_name=session_name,
                 session_file=str(sf),
                 name=session_name,
                 daily_limit=daily_limit,
+                is_master=is_master,
             )
         self.logger.info("Найдено сессий: %d (дневной лимит/аккаунт: %d)", len(session_files), daily_limit)
 
@@ -178,12 +291,17 @@ class AccountPool:
         try:
             with open(self.state_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if isinstance(data, dict) and {"chat_to_account", "account_cooldowns"} & data.keys():
+                return
+            if not isinstance(data, list):
+                raise ValueError("Состояние пула аккаунтов должно быть JSON-массивом")
             for item in data:
                 acc = TelegramAccount(
                     session_name=item.get("session_name", ""),
                     session_file=item.get("session_file", ""),
                     name=item.get("name", ""),
                     daily_limit=item.get("daily_limit", 30),
+                    is_master=item.get("is_master", False),
                 )
                 acc.is_active = item.get("is_active", True)
                 acc.failure_count = item.get("failure_count", 0)
@@ -206,6 +324,7 @@ class AccountPool:
                     "session_file": acc.session_file,
                     "name": acc.name,
                     "daily_limit": acc.daily_limit,
+                    "is_master": acc.is_master,
                     "is_active": acc.is_active,
                     "failure_count": acc.failure_count,
                     "daily_sent": acc.daily_sent,

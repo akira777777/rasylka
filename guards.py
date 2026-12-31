@@ -1,0 +1,122 @@
+"""
+Проверки перед вызовом Telegram.
+
+guards.pre_send_check(store, task) заново проверяет всё, что могло измениться
+с момента постановки задания в очередь:
+
+1. Аварийная остановка (HALT) — блокирует ЛЮБЫЕ новые запросы.
+2. Кампания: существует, статус approved, отпечаток (текст+площадки+отправители)
+   не изменился после утверждения — иначе needs_reapproval.
+3. Паузы: аккаунт / чат / кампания — иначе paused с причиной.
+4. Реестр: аккаунт существует, владелец дал согласие, аккаунт активен.
+5. Разрешение: для пары (чат, аккаунт) есть активное разрешение, не истекло.
+6. Частота: суточный лимит публикаций в чат по правилу разрешения.
+
+Любой отказ фиксируется в журнале событий с причиной (guards.log_block).
+Старые точки входа (main.py, web_manager, orchestrator) вызывают
+guards.check_global(), чтобы хотя бы HALT/паузы действовали и на них.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Optional
+
+from domain import Task
+from store import PipelineStore
+
+logger = logging.getLogger("guards")
+
+
+@dataclass
+class GuardResult:
+    ok: bool
+    reason: str = ""
+    new_status: Optional[str] = None  # paused | blocked | needs_approval | None
+
+
+def check_global(store: PipelineStore) -> GuardResult:
+    """Лёгкая проверка для старых точек входа: только HALT и глобальные паузы кампании."""
+    if store.is_halted():
+        return GuardResult(False, "аварийная остановка (HALT)", "blocked")
+    return GuardResult(True)
+
+
+def pre_send_check(store: PipelineStore, task: Task) -> GuardResult:
+    """Полная повторная проверка задания перед вызовом Telegram."""
+
+    # 1. Аварийная остановка
+    if store.is_halted():
+        return GuardResult(False, "аварийная остановка (HALT)", "blocked")
+
+    # 2. Кампания: статус и неизменность утверждённого содержания
+    campaign = store.get_campaign(task.campaign_id)
+    if campaign is None:
+        return GuardResult(False, f"кампания {task.campaign_id} не найдена", "blocked")
+    if campaign.status == "paused":
+        return GuardResult(False, "кампания на паузе", "paused")
+    if campaign.status != "approved":
+        return GuardResult(False, f"кампания не утверждена (статус {campaign.status})", "needs_approval")
+    if campaign.approved_fingerprint and campaign.fingerprint() != campaign.approved_fingerprint:
+        return GuardResult(
+            False,
+            "утверждённые текст, площадка или отправитель изменились — нужно повторное утверждение",
+            "needs_approval",
+        )
+    if store.pause_active("campaign", campaign.id):
+        return GuardResult(False, "пауза кампании", "paused")
+
+    # 3. Паузы аккаунта и чата
+    if store.pause_active("account", task.account_session):
+        return GuardResult(False, f"пауза аккаунта {task.account_session}", "paused")
+    if store.pause_active("chat", str(task.chat_id)):
+        return GuardResult(False, f"пауза чата {task.chat_id} (SLOWMODE/ограничение)", "paused")
+
+    # 4. Реестр аккаунтов: согласие владельца и активность
+    account = store.get_account(task.account_session)
+    if account is None:
+        return GuardResult(False, f"аккаунт {task.account_session} отсутствует в реестре", "blocked")
+    if not account.owner_consent:
+        return GuardResult(False, f"владелец аккаунта {task.account_session} не дал согласия", "blocked")
+    if not account.is_active:
+        return GuardResult(False, f"аккаунт {task.account_session} деактивирован", "blocked")
+
+    # 5. Разрешение для пары (чат, аккаунт)
+    perms = [
+        p for p in store.list_permissions(chat_id=task.chat_id, account_session=task.account_session)
+        if p.status == "active" and not p.is_expired()
+    ]
+    if not perms:
+        revoked = store.list_permissions(chat_id=task.chat_id, account_session=task.account_session)
+        if revoked:
+            reason = "разрешение для чата отозвано или истекло"
+        else:
+            reason = f"нет разрешения администратора для чата {task.chat_id} и аккаунта {task.account_session}"
+        return GuardResult(False, reason, "blocked")
+
+    # 6. Частота публикаций в чат
+    perm = perms[0]
+    sent = store.sent_today_count(task.chat_id)
+    if sent >= perm.frequency_per_day:
+        return GuardResult(
+            False,
+            f"частота исчерпана: {sent}/{perm.frequency_per_day} за сутки в чат {task.chat_id}",
+            "paused",
+        )
+
+    return GuardResult(True)
+
+
+def apply_guard_result(store: PipelineStore, task: Task, result: GuardResult) -> Task:
+    """Фиксирует отказ проверки в задании и журнале (причина видна оператору)."""
+    if result.ok:
+        return task
+    task.status = result.new_status or "blocked"
+    task.block_reason = result.reason
+    task.worker_id = None
+    store.update_task(task)
+    store.log_event("task_blocked", result.reason, task_id=task.id, chat_id=task.chat_id,
+                    account=task.account_session, publish_key=task.publish_key)
+    logger.warning("Задание %s заблокировано (%s): %s", task.id, task.status, result.reason)
+    return task

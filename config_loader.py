@@ -1,9 +1,11 @@
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 
 
-def load_config(file_path="config.json"):
+def load_config(file_path="config.json", *, strict=False):
     """Загружает и возвращает конфигурацию из JSON-файла."""
     try:
         with open(file_path, "r", encoding="utf-8") as f:
@@ -12,19 +14,36 @@ def load_config(file_path="config.json"):
         logging.error("Файл конфигурации %s не найден!", file_path)
         return {}
     except json.JSONDecodeError as e:
+        if strict:
+            raise
         logging.error("Ошибка JSON в %s: %s", file_path, e)
         return {}
 
 
 def save_config(config, file_path="config.json"):
     """Сохраняет конфигурацию в JSON-файл (используется веб-интерфейсом)."""
+    temp_path = None
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=4, ensure_ascii=False)
+        target = Path(file_path).resolve()
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, delete=False
+        ) as f:
+            temp_path = Path(f.name)
+            json.dump(config, f, indent=4, ensure_ascii=False, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, target)
+        temp_path = None
         return True
     except Exception as e:
         logging.error("Не удалось сохранить конфигурацию %s: %s", file_path, e)
         return False
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                logging.warning("Не удалось удалить временный файл конфигурации %s", temp_path)
 
 
 def setup_logging(log_file="broadcast_bot.log"):

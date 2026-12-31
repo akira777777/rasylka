@@ -71,23 +71,25 @@ async def resolve_usernames(usernames):
 
 
 def save_resolved_ids_to_config(resolved_ids, config_path="config.json"):
-    """Добавляет найденные числовые ID в config.json без дубликатов."""
+    """УСТАРЕЛО: сохранение ID прямо в config.json запрещено.
+
+    Резолв юзернеймов (ссылок, предоставленных оператором) сохраняет их как
+    КАНДИДАТОВ с основанием «ссылка оператора». Отправка — только через
+    утверждённую кампанию с разрешением администратора.
+    """
     if not resolved_ids:
         return 0
 
-    config = load_config(config_path)
-    existing = set(str(x) for x in config.get("chat_ids", []))
-    added = 0
-    for chat_id in resolved_ids.values():
-        s_id = str(chat_id)
-        if s_id not in existing:
-            config.setdefault("chat_ids", []).append(chat_id)
-            existing.add(s_id)
-            added += 1
+    from store import PipelineStore
 
-    if added > 0:
-        save_config(config, config_path)
-    return added
+    store = PipelineStore()
+    chats = [
+        {"chat_id": chat_id, "title": username.lstrip("@"), "username": username.lstrip("@")}
+        for username, chat_id in resolved_ids.items()
+    ]
+    added = store.add_candidates(chats, source="operator-links",
+                                 relevance_basis="юзернейм предоставлен оператором")
+    return len(added)
 
 
 async def main():
