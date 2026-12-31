@@ -25,9 +25,10 @@ function setButtonLoading(btn, loading) {
 function getAdminToken() {
     try {
         const params = new URLSearchParams(window.location.search);
-        const fromQuery = params.get('token');
-        if (fromQuery) {
-            localStorage.setItem('webAdminToken', fromQuery);
+        if (params.has('token')) {
+            // Не храним токен в URL/истории браузера — переносим в sessionStorage и чистим адресную строку.
+            const fromQuery = params.get('token');
+            if (fromQuery) sessionStorage.setItem('webAdminToken', fromQuery);
             params.delete('token');
             const qs = params.toString();
             const next = window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash;
@@ -35,8 +36,8 @@ function getAdminToken() {
         }
     } catch (_) { /* ignore storage/URL errors */ }
     return (
-        localStorage.getItem('webAdminToken')
-        || sessionStorage.getItem('webAdminToken')
+        sessionStorage.getItem('webAdminToken')
+        || localStorage.getItem('webAdminToken')
         || ''
     ).trim();
 }
@@ -53,7 +54,7 @@ async function callApi(endpoint, method = 'GET', body = null) {
     const data = await response.json().catch(() => null);
     if (!response.ok) {
         if (response.status === 401) {
-            throw new Error('Нужен WEB_ADMIN_TOKEN (сохраните ?token=... или localStorage.webAdminToken)');
+            throw new Error('Нужен WEB_ADMIN_TOKEN (укажите в sessionStorage.webAdminToken)');
         }
         throw new Error(data?.error || `Ошибка запроса (HTTP ${response.status}).`);
     }
