@@ -141,8 +141,11 @@ def test_warmup_worker_cycle(tmp_path):
     assert stats["cross_messages"] == 2
 
     store.set_halt("test")
-    halted = asyncio.run(run_warmup_cycle([("acc1", c1), ("acc2", c2)], store))
-    assert halted == {"skipped": "halted"}
+    try:
+        halted = asyncio.run(run_warmup_cycle([("acc1", c1), ("acc2", c2)], store))
+        assert halted == {"skipped": "halted"}
+    finally:
+        store.clear_halt()
 
 
 def test_account_pool_sync_with_store(tmp_path):
