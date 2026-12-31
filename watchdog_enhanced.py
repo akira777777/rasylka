@@ -20,7 +20,9 @@ import socket
 import subprocess
 import sys
 import time
+from collections import deque
 from datetime import datetime
+from pathlib import Path
 from threading import Event
 
 try:
@@ -28,12 +30,18 @@ try:
 except ImportError:
     psutil = None
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+
 # Файлы для мониторинга
 MAIN_SCRIPT = "main.py"
-LOG_FILE = "bot_watchdog.log"
+LOG_FILE = str(SCRIPT_DIR / "bot_watchdog.log")
 MAIN_LOG_FILE = "broadcast_bot.log"
-PID_FILE = "bot_running.pid"
-HALT_FILE = "HALT"
+PID_FILE = str(SCRIPT_DIR / "bot_running.pid")
+HALT_FILE = str(SCRIPT_DIR / "HALT")
+
+MAX_RESTARTS_PER_WINDOW = 5
+RESTART_WINDOW_SECONDS = 900
+_restart_timestamps: deque[float] = deque()
 
 # Стандартные Telegram DC (TCP 443)
 TELEGRAM_DCS = (
@@ -45,11 +53,27 @@ TELEGRAM_DCS = (
 STOP_EVENT = Event()
 
 
+def _tail_lines(path, max_lines: int = 50, max_bytes: int = 65536) -> list[str]:
+    """Читает последние max_lines строк без загрузки всего лог-файла в память."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes), os.SEEK_SET)
+            chunk = f.read().decode("utf-8", errors="replace")
+        return chunk.splitlines()[-max_lines:]
+    except OSError:
+        return []
+
+
 def log(msg):
     """Записать сообщение в консоль и лог (UTF-8)."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[{timestamp}] 📺 {msg}"
-    print(line)
+    line = f"[{timestamp}] [WD] {msg}"
+    try:
+        print(line)
+    except UnicodeEncodeError:
+        print(line.encode("ascii", errors="replace").decode("ascii"))
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -72,12 +96,20 @@ def get_pid():
 
 
 def check_process_alive(pid):
-    """Проверить, жив ли процесс с указанным PID (кроссплатформенно)."""
+    """Проверить, жив ли именно процесс main.py с указанным PID."""
     if pid is None:
         return False
     if psutil is not None:
         try:
-            return psutil.pid_exists(pid)
+            proc = psutil.Process(pid)
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                return False
+            cmdline = " ".join(proc.cmdline()).lower()
+            return MAIN_SCRIPT.lower() in cmdline
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return False
+        except psutil.AccessDenied:
+            return True
         except Exception:
             pass
     # Fallback без psutil
@@ -111,8 +143,7 @@ def parse_main_loop_log(log_path):
     """Анализ логов на ошибки сети/FloodWait/авторизации (последние 50 строк)."""
     last_error = None
     try:
-        with open(log_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()[-50:]
+        lines = _tail_lines(log_path, max_lines=50)
         for line in reversed(lines):
             low = line.lower()
             if "flood_wait" in low or "floodwait" in low:
@@ -150,8 +181,7 @@ def analyze_last_run(log_path):
     if not os.path.exists(log_path):
         return issues
     try:
-        with open(log_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()[-30:]
+        lines = _tail_lines(log_path, max_lines=30)
         for line in reversed(lines):
             text = line.strip().lower()
             if "flood_wait" in text or "floodwait" in text:
@@ -203,17 +233,38 @@ def main():
                 else:
                     log("🔴 PID-файл отсутствует. Запускаем бота впервые...")
 
-                issues = analyze_last_run(MAIN_LOG_FILE)
+                main_log = MAIN_LOG_FILE if os.path.isabs(MAIN_LOG_FILE) else str(SCRIPT_DIR / MAIN_LOG_FILE)
+                issues = analyze_last_run(main_log)
                 for issue_type, msg in issues[:3]:
                     emoji = "⚠️" if issue_type == "slow_network" else "⛔"
                     log(f"{emoji} {issue_type}: {msg}")
 
+                now = time.monotonic()
+                while _restart_timestamps and now - _restart_timestamps[0] > RESTART_WINDOW_SECONDS:
+                    _restart_timestamps.popleft()
+                if len(_restart_timestamps) >= MAX_RESTARTS_PER_WINDOW:
+                    log(
+                        f"Circuit breaker: {len(_restart_timestamps)} перезапусков за "
+                        f"{RESTART_WINDOW_SECONDS // 60} мин — пауза 15 мин."
+                    )
+                    STOP_EVENT.wait(RESTART_WINDOW_SECONDS)
+                    continue
+
                 if not smart_restart(30, 180):
+                    continue
+
+                # Повторно проверяем, не запустил ли оператор бота за время ожидания
+                if check_process_alive(get_pid()):
+                    log("Бот уже запущен другим процессом — пропускаем перезапуск.")
                     continue
 
                 # Перезапускаем main.py
                 try:
-                    subprocess.Popen([sys.executable, MAIN_SCRIPT], cwd=os.getcwd())
+                    subprocess.Popen(
+                        [sys.executable, str(SCRIPT_DIR / MAIN_SCRIPT)],
+                        cwd=str(SCRIPT_DIR),
+                    )
+                    _restart_timestamps.append(time.monotonic())
                     log("✅ main.py запущен.")
                 except Exception as e:
                     log(f"❌ Не удалось запустить main.py: {e}")

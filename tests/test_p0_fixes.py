@@ -151,12 +151,15 @@ def test_execute_task_forwards_anti_ban_to_guards(tmp_path):
     _, task = _seed(store)
     client = FakeClient()
 
-    # Always-night window (0..24? Use start=0, end=23 or exact current hour)
-    hour = time.localtime().tm_hour
+    from config_loader import get_current_hour
+
+    # Always-night window around current Europe/Belgrade hour
+    hour = get_current_hour("Europe/Belgrade")
     anti_ban = {
         "avoid_night_sending": True,
         "stealth_hours_start": hour,
         "stealth_hours_end": (hour + 1) % 24,
+        "timezone": "Europe/Belgrade",
     }
     res = asyncio.run(sender_module.execute_task(store, task, client, live=True, anti_ban=anti_ban))
     assert res.status == "paused"

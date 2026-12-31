@@ -1,4 +1,5 @@
 import os
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -24,5 +25,10 @@ req = urllib.request.Request(
 try:
     r = urllib.request.urlopen(req, timeout=10)
     print("status:", r.status, "- ПЛОХО: запуск прошёл без live-подтверждения")
+    sys.exit(1)
 except urllib.error.HTTPError as e:
-    print("status:", e.code, "-", e.read().decode("utf-8")[:200])
+    body = e.read().decode("utf-8")[:200]
+    print("status:", e.code, "-", body)
+    if e.code != 403:
+        print(f"ПЛОХО: ожидался 403, получен {e.code}")
+        sys.exit(1)

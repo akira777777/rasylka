@@ -40,15 +40,20 @@ def update_campaign_fields(store: PipelineStore, campaign_id: str, **fields) -> 
     campaign = store.get_campaign(campaign_id)
     if campaign is None:
         return None
-    was_approved = campaign.status == "approved"
+    was_approved = campaign.status == "approved" or (
+        campaign.status == "paused" and bool(campaign.approved_fingerprint)
+    )
     for key, value in fields.items():
         if hasattr(campaign, key) and key not in ("id", "status", "approved_fingerprint", "approved_at"):
             setattr(campaign, key, value)
 
     if was_approved:
+        # Сначала переводим кампанию в needs_reapproval и сбрасываем отпечаток,
+        # чтобы сбой в середине цикла по заданиям не оставил approved + новый текст.
         campaign.status = "needs_reapproval"
         campaign.approved_fingerprint = None
         campaign.approved_at = None
+        store.save_campaign(campaign)
         # Задания утверждённой кампании, ещё не отправленные, — на повторное утверждение
         for task in store.list_tasks(status=("queued", "paused", "needs_approval")):
             if task.campaign_id == campaign.id:
@@ -57,7 +62,8 @@ def update_campaign_fields(store: PipelineStore, campaign_id: str, **fields) -> 
                 store.update_task(task)
         store.log_event("campaign_needs_reapproval", "изменены текст, площадка или отправитель",
                         campaign_id=campaign.id)
-    store.save_campaign(campaign)
+    else:
+        store.save_campaign(campaign)
     return campaign
 
 

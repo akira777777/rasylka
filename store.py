@@ -20,6 +20,7 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -75,34 +76,73 @@ class StoreLockError(RuntimeError):
     """Не удалось получить эксклюзивную блокировку хранилища."""
 
 
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _get_thread_lock(data_dir: Path, name: str) -> threading.Lock:
+    key = (str(data_dir.resolve()), name)
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+def _read_lock_token(path: Path) -> tuple[Optional[int], Optional[str]]:
+    try:
+        raw = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None, None
+    if not raw:
+        return None, None
+    parts = raw.split()
+    try:
+        pid = int(parts[0])
+        pid = pid if pid > 0 else None
+    except ValueError:
+        pid = None
+    token = parts[1] if len(parts) >= 2 else None
+    return pid, token
+
+
 class _FileLock:
-    """Лёгкий кросс-процессный лок: data/<name>.lock с pid и временем."""
+    """Кросс-процессный лок: data/<name>.lock с pid, токеном владельца и временем."""
 
     def __init__(self, data_dir: Path, name: str):
         self.path = data_dir / f"{name}.lock"
-        self._thread_lock = threading.Lock()
+        self._thread_lock = _get_thread_lock(data_dir, name)
+        self._owner_token: Optional[str] = None
 
     def __enter__(self):
         self._thread_lock.acquire()
         deadline = time.time() + 10
+        token = uuid.uuid4().hex
         while True:
             try:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, f"{os.getpid()} {time.time()}".encode("ascii"))
-                os.close(fd)
+                try:
+                    os.write(fd, f"{os.getpid()} {token} {time.time()}".encode("ascii"))
+                finally:
+                    os.close(fd)
+                self._owner_token = token
                 return self
             except FileExistsError:
                 # Сбитый лок от мёртвого процесса или протухший по таймауту — выкидываем
                 try:
                     stat = os.stat(self.path)
-                    if time.time() - stat.st_mtime > LOCK_STALE_SECONDS:
-                        self.path.unlink(missing_ok=True)
-                        continue
-                    lock_pid = _read_lock_pid(self.path)
-                    if lock_pid is not None and not _is_pid_alive(lock_pid):
-                        logger.warning("Снят устаревший лок %s (PID %d не существует)", self.path, lock_pid)
-                        self.path.unlink(missing_ok=True)
-                        continue
+                    lock_pid, lock_tok = _read_lock_token(self.path)
+                    is_stale = time.time() - stat.st_mtime > LOCK_STALE_SECONDS
+                    is_dead = lock_pid is not None and not _is_pid_alive(lock_pid)
+                    if is_stale or is_dead:
+                        # Перечитываем токен непосредственно перед удалением (снижаем окно гонки)
+                        cur_pid, cur_tok = _read_lock_token(self.path)
+                        if cur_pid == lock_pid and cur_tok == lock_tok:
+                            if is_dead:
+                                logger.warning("Снят устаревший лок %s (PID %d не существует)", self.path, lock_pid)
+                            self.path.unlink(missing_ok=True)
+                            continue
                 except OSError:
                     pass
                 if time.time() > deadline:
@@ -115,22 +155,51 @@ class _FileLock:
 
     def __exit__(self, exc_type, exc, tb):
         try:
-            self.path.unlink(missing_ok=True)
+            # Удаляем только собственный lock-файл
+            if self._owner_token is not None:
+                _, cur_tok = _read_lock_token(self.path)
+                if cur_tok == self._owner_token:
+                    self.path.unlink(missing_ok=True)
         except OSError:
             pass
-        self._thread_lock.release()
+        finally:
+            self._owner_token = None
+            self._thread_lock.release()
         return False
 
 
+def _replace_with_retry(tmp_name: str, target: Path, attempts: int = 6) -> None:
+    """На Windows/OneDrive os.replace может кратковременно давать PermissionError."""
+    delay = 0.02
+    for i in range(attempts):
+        try:
+            os.replace(tmp_name, target)
+            return
+        except PermissionError:
+            if i + 1 >= attempts:
+                raise
+            time.sleep(delay)
+            delay = min(0.5, delay * 2)
+
+
 def _atomic_write_json(path: Path, data) -> None:
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=str(path.parent), delete=False, suffix=".tmp"
-    ) as f:
-        tmp_name = f.name
-        json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_name, path)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(path.parent), delete=False, suffix=".tmp"
+        ) as f:
+            tmp_name = f.name
+            json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        _replace_with_retry(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class PipelineStore:
@@ -186,14 +255,15 @@ class PipelineStore:
             by_id = {c["chat_id"]: c for c in raw}
             now = time.time()
             for chat in chats:
-                cid = chat.get("chat_id")
-                if cid is None:
+                raw_cid = chat.get("chat_id")
+                if raw_cid is None:
                     continue
+                cid = int(raw_cid)
                 if cid in by_id:
                     by_id[cid]["checked_at"] = now
                     continue
                 cand = Candidate(
-                    chat_id=int(cid),
+                    chat_id=cid,
                     title=chat.get("title", "") or "",
                     username=chat.get("username"),
                     is_channel=bool(chat.get("is_channel", False)),
@@ -290,9 +360,15 @@ class PipelineStore:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
+            if not isinstance(data, dict):
+                raise ValueError(f"Файл {path} повреждён: ожидался JSON-объект")
+            return data
+        except json.JSONDecodeError as e:
+            logger.error("Файл пауз %s повреждён (JSON): %s — fail-closed", path, e)
+            raise ValueError(f"Повреждён файл пауз {path}: {e}") from e
+        except OSError as e:
+            logger.error("Не удалось прочитать файл пауз %s: %s", path, e)
+            raise
 
     def set_pause(self, kind: str, key: str, seconds: float) -> float:
         """Ставит паузу (account|chat|campaign). Возвращает timestamp окончания.
@@ -356,7 +432,24 @@ class PipelineStore:
             return ""
 
     def set_halt(self, reason: str = "") -> None:
-        self.halt_file.write_text(reason or "аварийная остановка", encoding="utf-8")
+        self.halt_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=str(self.halt_file.parent), delete=False, suffix=".tmp"
+            ) as f:
+                tmp_name = f.name
+                f.write(reason or "аварийная остановка")
+                f.flush()
+                os.fsync(f.fileno())
+            _replace_with_retry(tmp_name, self.halt_file)
+            tmp_name = None
+        finally:
+            if tmp_name is not None:
+                try:
+                    Path(tmp_name).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def clear_halt(self) -> None:
         self.halt_file.unlink(missing_ok=True)
@@ -373,9 +466,26 @@ class PipelineStore:
         with self._locks["tasks"]:
             raw = self._read("tasks")
             for d in raw:
-                if d.get("publish_key") == task.publish_key and d.get("status") in ("sent", "unknown", "queued", "sending", "paused", "failed", "blocked"):
+                if d.get("dry_run"):
+                    continue
+                status = d.get("status")
+                if d.get("publish_key") == task.publish_key and status in (
+                    "sent", "unknown", "queued", "sending", "paused", "failed", "blocked", "needs_approval"
+                ):
                     logger.info("Задание с ключом %s уже существует (%s) — пропуск",
-                                task.publish_key, d.get("status"))
+                                task.publish_key, status)
+                    return Task.from_dict(d)
+                # Защита от двойной отправки в один чат/слот при переназначении аккаунта
+                if (
+                    d.get("campaign_id") == task.campaign_id
+                    and d.get("chat_id") == task.chat_id
+                    and d.get("slot") == task.slot
+                    and status in ("sent", "sending", "unknown")
+                ):
+                    logger.info(
+                        "Слот %s для чата %s в кампании %s уже занят (%s) — пропуск",
+                        task.slot, task.chat_id, task.campaign_id, status,
+                    )
                     return Task.from_dict(d)
             raw.append(task.to_dict())
             self._write("tasks", raw)
@@ -505,6 +615,8 @@ class PipelineStore:
         return record
 
     def list_events(self, limit: int = 100) -> list[dict]:
+        if limit <= 0:
+            return []
         raw = self._read("events")
         return raw[-limit:]
     # ------------------------------------------------------------------

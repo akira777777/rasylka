@@ -72,7 +72,7 @@ def pre_send_check(store: PipelineStore, task: Task, anti_ban: Optional[dict] = 
         return GuardResult(False, "кампания на паузе", "paused")
     if campaign.status != "approved":
         return GuardResult(False, f"кампания не утверждена (статус {campaign.status})", "needs_approval")
-    if campaign.approved_fingerprint and campaign.fingerprint() != campaign.approved_fingerprint:
+    if not campaign.approved_fingerprint or campaign.fingerprint() != campaign.approved_fingerprint:
         return GuardResult(
             False,
             "утверждённые текст, площадка или отправитель изменились — нужно повторное утверждение",
@@ -117,7 +117,7 @@ def pre_send_check(store: PipelineStore, task: Task, anti_ban: Optional[dict] = 
 
     # 6. Проверка «Я не бот» и частота публикаций в чат
     perm = perms[0]
-    if perm.human_check_status in ("pending", "unchecked"):
+    if perm.human_check_status not in ("not_required", "verified"):
         return GuardResult(
             False,
             f"проверка «Я не бот» не подтверждена для чата {task.chat_id} и аккаунта {task.account_session} "

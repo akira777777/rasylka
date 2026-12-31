@@ -216,6 +216,17 @@ def test_slowmode_wait_pauses_chat_for_specified_duration(tmp_path):
 
     client = FakeClient(error=SlowModeError("chat has SLOWMODE_WAIT_300 limit"))
     before = time.time()
+    result = asyncio.run(execute_task(store, task, client, live=True))
+
+    assert result.status == "queued"
+    assert result.reason == "SLOWMODE_WAIT_300"
+    assert store.pause_active("chat", str(CHAT_ID)) is True
+    assert store.get_pause("chat", str(CHAT_ID)) >= before + 295
+
+    saved = store.get_task(task.id)
+    assert saved.status == "queued"
+    assert saved.run_after >= before + 300
+    assert saved.last_error == "SLOWMODE_WAIT_300"
 # ----------------------------------------------------------------------
 # 7. Неизвестный результат — без авто-повтора
 # ----------------------------------------------------------------------

@@ -30,27 +30,40 @@ from store import PipelineStore
 
 logger = logging.getLogger("sender")
 
-# Ошибки, означающие отзыв/потерю сессии или блокировку аккаунта
+# Ошибки, означающие отзыв/потерю сессии, спам-ограничение или блокировку аккаунта
 _SESSION_BLOCK_ERRORS: tuple = ()
+_SPAM_RESTRICT_ERRORS: tuple = ()
 _PERMISSION_BLOCK_ERRORS: tuple = ()
+_AMBIGUOUS_RPC_ERRORS: tuple = ()
+_FLOOD_ERRORS: tuple = ()
 try:  # telethon может быть отсутствует в тестовом окружении — не падаем
     from telethon.errors import (
         ChatWriteForbiddenError, ChannelPrivateError, ChatAdminRequiredError,
         UserBannedInChannelError, UserNotParticipantError, ChatRestrictedError,
         PeerIdInvalidError, ChannelInvalidError,
+        ChatSendPlainForbiddenError, ChatSendMediaForbiddenError,
+        PeerFloodError, PhoneNumberBannedError, UserRestrictedError,
+        FloodPremiumWaitError, FloodTestPhoneWaitError,
+        TimedOutError, ServerError,
         UserDeactivatedBanError,
         UnauthorizedError as _TelethonUnauthorized,
         FloodWaitError as _TelethonFloodWait,
     )
     # UnauthorizedError — базовый класс AuthKeyUnregisteredError, AuthKeyDropped и т.п.
     _SESSION_BLOCK_ERRORS = (
-        _TelethonUnauthorized, UserDeactivatedBanError,
+        _TelethonUnauthorized, UserDeactivatedBanError, PhoneNumberBannedError,
+    )
+    _SPAM_RESTRICT_ERRORS = (
+        PeerFloodError, UserRestrictedError,
     )
     _PERMISSION_BLOCK_ERRORS = (
         ChatWriteForbiddenError, ChannelPrivateError, ChatAdminRequiredError,
         UserBannedInChannelError, UserNotParticipantError, ChatRestrictedError,
         PeerIdInvalidError, ChannelInvalidError,
+        ChatSendPlainForbiddenError, ChatSendMediaForbiddenError,
     )
+    _AMBIGUOUS_RPC_ERRORS = (TimedOutError, ServerError)
+    _FLOOD_ERRORS = (_TelethonFloodWait, FloodPremiumWaitError, FloodTestPhoneWaitError)
     FloodWaitError = _TelethonFloodWait
 except ImportError:  # pragma: no cover
     class FloodWaitError(Exception):
@@ -59,6 +72,7 @@ except ImportError:  # pragma: no cover
         def __init__(self, seconds: int = 0):
             super().__init__(f"FLOOD_WAIT_{seconds}")
             self.seconds = seconds
+    _FLOOD_ERRORS = (FloodWaitError,)
 
 
 def _is_slowmode_error(exc: BaseException) -> bool:
@@ -110,7 +124,21 @@ async def execute_task(store: PipelineStore, task: Task, client, live: bool = Tr
 
     try:
         message_id = await _mtproto_send(client, task)
-    except FloodWaitError as e:
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as e:
+        # Прерывание во время live-отправки: результат нельзя подтвердить — помечаем unknown
+        # и обязательно пробрасываем исключение дальше, чтобы процесс корректно завершился.
+        task.status = "unknown"
+        task.block_reason = f"отправка прервана: {type(e).__name__}"
+        task.worker_id = None
+        try:
+            store.update_task(task)
+            store.log_event("task_unknown", task.block_reason, task_id=task.id,
+                            account=task.account_session, chat_id=task.chat_id,
+                            publish_key=task.publish_key)
+        except Exception:
+            logger.exception("Не удалось сохранить статус unknown при прерывании задания %s", task.id)
+        raise
+    except _FLOOD_ERRORS as e:
         seconds = int(getattr(e, "seconds", 0) or 0) or 60
         store.set_pause("account", task.account_session, seconds)
         task.status = "queued"
@@ -124,7 +152,7 @@ async def execute_task(store: PipelineStore, task: Task, client, live: bool = Tr
                        seconds, task.account_session)
         return SendResult("queued", f"FLOOD_WAIT_{seconds}")
 
-    except BaseException as e:  # noqa: BLE001 — разбираем типы ниже
+    except Exception as e:  # noqa: BLE001 — разбираем типы ниже
         if _is_slowmode_error(e):
             seconds = _slowmode_seconds(e)
             store.set_pause("chat", str(task.chat_id), seconds)
@@ -153,6 +181,22 @@ async def execute_task(store: PipelineStore, task: Task, client, live: bool = Tr
                             account=task.account_session, chat_id=task.chat_id)
             return SendResult("blocked", task.block_reason)
 
+        if _SPAM_RESTRICT_ERRORS and isinstance(e, _SPAM_RESTRICT_ERRORS):
+            # Спам-ограничение Telegram: помечаем restricted и ставим паузу 24ч
+            acc = store.get_account(task.account_session)
+            if acc is not None:
+                acc.spambot_status = "restricted"
+                acc.spambot_note = f"auto-blocked on {type(e).__name__}"
+                store.upsert_account(acc)
+            store.set_pause("account", task.account_session, 86400)
+            task.status = "blocked"
+            task.block_reason = f"спам-ограничение аккаунта: {type(e).__name__}"
+            task.worker_id = None
+            store.update_task(task)
+            store.log_event("account_restricted", task.block_reason, task_id=task.id,
+                            account=task.account_session, chat_id=task.chat_id)
+            return SendResult("blocked", task.block_reason)
+
         if _PERMISSION_BLOCK_ERRORS and isinstance(e, _PERMISSION_BLOCK_ERRORS):
             task.status = "blocked"
             task.block_reason = f"потеря прав в чате: {type(e).__name__}"
@@ -162,7 +206,17 @@ async def execute_task(store: PipelineStore, task: Task, client, live: bool = Tr
                             account=task.account_session, chat_id=task.chat_id)
             return SendResult("blocked", task.block_reason)
 
-        if isinstance(e, (asyncio.TimeoutError, ConnectionError, OSError, asyncio.IncompleteReadError)):
+        if isinstance(e, FileNotFoundError):
+            # Медиа отсутствует локально — вызов SendMediaRequest не выполнялся
+            task.status = "blocked"
+            task.block_reason = f"утверждённый медиафайл не найден: {e}"
+            task.worker_id = None
+            store.update_task(task)
+            store.log_event("media_missing", task.block_reason, task_id=task.id,
+                            account=task.account_session, chat_id=task.chat_id)
+            return SendResult("blocked", task.block_reason)
+
+        if isinstance(e, (asyncio.TimeoutError, ConnectionError, OSError, asyncio.IncompleteReadError) + _AMBIGUOUS_RPC_ERRORS):
             # Результат нельзя подтвердить — unknown, авто-повтор запрещён
             task.status = "unknown"
             task.block_reason = f"результат неподтверждён: {type(e).__name__}"
@@ -215,6 +269,8 @@ async def run_queue(store: PipelineStore,
     worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
     processed = 0
     while True:
+        if max_tasks is not None and processed >= max_tasks:
+            break
         if stop_check is not None and stop_check():
             break
         if store.is_halted():
@@ -279,7 +335,7 @@ async def run_queue(store: PipelineStore,
                 else inter_task_delay
             )
             slept = 0.0
-            while slept < delay and (stop_check is None or not stop_check()):
+            while slept < delay and (stop_check is None or not stop_check()) and not store.is_halted():
                 chunk = min(5.0, delay - slept)
                 await asyncio.sleep(chunk)
                 slept += chunk
@@ -324,31 +380,37 @@ async def _mtproto_send(client, task: Task) -> Optional[int]:
                 raise ValueError(f"Путь к медиафайлу выходит за пределы content/: {task.media_filename!r}")
         entity = await client.get_entity(task.chat_id)
         if task.media_filename:
-            if media_path.exists():
-                uploaded = await client.upload_file(str(media_path))
-                ext = media_path.suffix.lower()
-                # Фото — InputMediaUploadedPhoto, всё остальное (PDF, DOC, ZIP и т.д.) — документ.
-                if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
-                    media = InputMediaUploadedPhoto(file=uploaded)
-                else:
-                    mime_type = mimetypes.guess_type(media_path.name)[0] or "application/octet-stream"
-                    media = InputMediaUploadedDocument(
-                        file=uploaded,
-                        mime_type=mime_type,
-                        attributes=[DocumentAttributeFilename(file_name=media_path.name)],
-                    )
+            if not media_path.exists():
+                raise FileNotFoundError(f"Медиафайл не найден: content/{media_path.name}")
+            uploaded = await client.upload_file(str(media_path))
+            ext = media_path.suffix.lower()
+            # Фото — InputMediaUploadedPhoto, всё остальное (PDF, DOC, ZIP и т.д.) — документ.
+            if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
+                media = InputMediaUploadedPhoto(file=uploaded)
             else:
-                logger.warning("Медиа %s не найдено — отправляю только текст", task.media_filename)
+                mime_type = mimetypes.guess_type(media_path.name)[0] or "application/octet-stream"
+                media = InputMediaUploadedDocument(
+                    file=uploaded,
+                    mime_type=mime_type,
+                    attributes=[DocumentAttributeFilename(file_name=media_path.name)],
+                )
         if media is not None:
             result = await client(SendMediaRequest(peer=entity, media=media, message=task.text,
                                                    random_id=task.random_id))
         else:
             result = await client(SendMessageRequest(peer=entity, message=task.text,
                                                      random_id=task.random_id))
+        # UpdateShortSentMessage возвращает id напрямую без массива updates
+        direct_id = getattr(result, "id", None)
+        if direct_id is not None:
+            return int(direct_id)
         for upd in getattr(result, "updates", []):
             msg = getattr(upd, "message", None)
             mid = getattr(msg, "id", None)
             if mid is not None:
+                return int(mid)
+            mid = getattr(upd, "id", None)
+            if mid is not None and type(upd).__name__ == "UpdateMessageID":
                 return int(mid)
         return None
     msg = await client.send_message(task.chat_id, task.text, random_id=task.random_id)

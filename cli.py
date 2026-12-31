@@ -106,14 +106,21 @@ def cmd_candidate_settle(store: PipelineStore, args) -> int:
 
 
 def cmd_registry_add(store: PipelineStore, args) -> int:
+    existing = store.get_account(args.session)
+    consent = not args.no_consent
     rec = AccountRecord(
         session_name=args.session,
-        owner_name=args.owner or "",
-        owner_consent=not args.no_consent,
-        consent_at=time.time() if not args.no_consent else None,
+        owner_name=(args.owner if args.owner else (existing.owner_name if existing else "")),
+        owner_consent=consent,
+        consent_at=(time.time() if consent else None),
+        is_active=(existing.is_active if existing is not None else True),
+        spambot_status=(existing.spambot_status if existing is not None else "unchecked"),
+        spambot_checked_at=(existing.spambot_checked_at if existing is not None else None),
+        spambot_note=(existing.spambot_note if existing is not None else ""),
+        note=(existing.note if existing is not None else ""),
     )
     store.upsert_account(rec)
-    print(f"Аккаунт {rec.session_name} добавлен (согласие владельца: {rec.owner_consent})")
+    print(f"Аккаунт {rec.session_name} сохранён (согласие владельца: {rec.owner_consent}, активен: {rec.is_active})")
     return 0
 
 
@@ -164,7 +171,13 @@ def cmd_campaign_create(store: PipelineStore, args) -> int:
         assignments[chat.strip()] = acc.strip()
     media = args.media
     if media:
-        if not (Path("content") / media).exists():
+        media = media.strip()
+        content_dir = Path("content").resolve()
+        if not media or Path(media).name != media or "/" in media or "\\" in media:
+            print(f"Ошибка: недопустимое имя медиафайла: {args.media!r}")
+            return 1
+        media_path = (content_dir / media).resolve()
+        if media_path.parent != content_dir or not media_path.exists():
             print(f"Ошибка: файл media не найден в content/{media}")
             return 1
     camp = Campaign(title=args.title, text=text, chat_ids=chat_ids, assignments=assignments,
@@ -184,6 +197,7 @@ def cmd_campaign_preview(store: PipelineStore, args) -> int:
     print(f"Статус: {camp.status}")
     print(f"Чаты: {camp.chat_ids}")
     print(f"Отправители: {camp.assignments}")
+    print(f"Медиа: {camp.media_filename or 'нет'}")
     print("--- Текст ---")
     print(camp.text)
     print("----------------")
@@ -245,7 +259,11 @@ def cmd_run(store: PipelineStore, args) -> int:
 
     async def _run():
         from config_loader import load_config
-        config = load_config()
+        config = load_config(strict=args.live)
+        if args.live and (not isinstance(config, dict) or not config or not config.get("anti_ban")):
+            raise RuntimeError(
+                "config.json отсутствует, пуст или не содержит anti_ban — live-отправка заблокирована (fail-closed)."
+            )
         anti_ban = config.get("anti_ban", {}) if isinstance(config, dict) else {}
         stealth_mode = bool(config.get("stealth_mode", False)) if isinstance(config, dict) else False
         pause = float(config.get("pause_between_messages", 60)) if args.live else 0.0
@@ -253,17 +271,29 @@ def cmd_run(store: PipelineStore, args) -> int:
         # CLI-прогон конечен: вычерпываем очередь и завершаемся
         # (бесконечный режим — это main.py / веб-панель)
         max_tasks = args.max_tasks if args.max_tasks is not None else 1_000_000
-        return await run_queue(
-            store,
-            client_provider,
-            live=args.live,
-            max_tasks=max_tasks,
-            inter_task_delay=pause,
-            jitter_seconds=jitter,
-            anti_ban=anti_ban,
-        )
+        try:
+            return await run_queue(
+                store,
+                client_provider,
+                live=args.live,
+                max_tasks=max_tasks,
+                inter_task_delay=pause,
+                jitter_seconds=jitter,
+                anti_ban=anti_ban,
+            )
+        finally:
+            if args.live:
+                try:
+                    from orchestrator import orchestrator
+                    await orchestrator.disconnect_all()
+                except Exception:
+                    logging.exception("Не удалось отключить клиенты после завершения cli run")
 
-    processed = asyncio.run(_run())
+    try:
+        processed = asyncio.run(_run())
+    except Exception as e:
+        print(f"Ошибка запуска: {e}")
+        return 1
     print(f"Обработано заданий: {processed}")
     return 0
 

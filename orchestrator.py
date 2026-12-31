@@ -24,7 +24,7 @@ from telethon.errors import UnauthorizedError
 from telethon.errors import FloodWaitError, ChatWriteForbiddenError, RPCError, UserPrivacyRestrictedError, UserNotMutualContactError, UserAlreadyParticipantError
 from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest
 from telethon.tl.functions.messages import AddChatUserRequest
-from telethon.tl.types import InputPeerChannel, InputPeerChat
+from telethon.tl.types import Channel, Chat, InputPeerChannel, InputPeerChat
 
 from account_manager import account_pool, TelegramAccount
 from config_loader import DEFAULT_TIMEZONE, get_current_hour, load_config, save_config
@@ -196,7 +196,12 @@ class AccountOrchestrator:
             all_identifiers = [str(cid) for cid in chat_identifiers]
 
         for chat_identifier in all_identifiers:
-            norm = self._normalize_chat_identifier(chat_identifier)
+            try:
+                norm = self._normalize_chat_identifier(chat_identifier)
+            except ValueError as e:
+                logger.warning("%s", e)
+                results[str(chat_identifier)] = False
+                continue
             try:
                 digits = norm.removeprefix("-")
                 lookup = int(norm) if digits.isascii() and digits.isdigit() else norm
@@ -210,8 +215,8 @@ class AccountOrchestrator:
             except UnauthorizedError:
                 raise
             except FloodWaitError as e:
-                wait_time = getattr(e, "seconds", 60)
-                wait_time = min(wait_time, 300)
+                # Никогда не урезаем реальное ожидание Telegram!
+                wait_time = int(getattr(e, "seconds", 0) or 60)
                 logger.warning("FloodWait для %s: ждём %d сек...", norm, wait_time)
                 results[norm] = False
                 await asyncio.sleep(wait_time)
@@ -264,17 +269,20 @@ class AccountOrchestrator:
             if target_input_user is None:
                 return False
 
-            entity = await master_client.get_entity(norm)
+            digits = norm.removeprefix("-")
+            lookup = int(norm) if digits.isascii() and digits.isdigit() else norm
+            entity = await master_client.get_entity(lookup)
             # Для супергрупп и каналов — InviteToChannelRequest
-            if isinstance(entity, InputPeerChannel):
+            if isinstance(entity, (Channel, InputPeerChannel)):
                 await master_client(InviteToChannelRequest(
                     channel=entity,
                     users=[target_input_user]
                 ))
             # Для обычных чатов — AddChatUserRequest
-            elif isinstance(entity, InputPeerChat):
+            elif isinstance(entity, (Chat, InputPeerChat)):
+                chat_target_id = entity.chat_id if isinstance(entity, InputPeerChat) else entity.id
                 await master_client(AddChatUserRequest(
-                    chat_id=entity.chat_id,
+                    chat_id=chat_target_id,
                     user_id=target_input_user,
                     fwd_limit=0
                 ))
@@ -477,40 +485,27 @@ class AccountOrchestrator:
                 return True
 
             except ChatWriteForbiddenError:
-                self.logger.warning("%s не может писать в чат %s (бан). Ротация.", acc.name, chat_id)
-                account_pool.mark_failed(
-                    acc.session_name,
-                    error_code=403,
-                    chat_id=chat_id,
-                    max_failures=self.max_consecutive_failures,
-                )
+                self.logger.warning("%s не может писать в чат %s (бан в чате). Ротация.", acc.name, chat_id)
+                # Локальный бан в одном чате не должен навсегда выключать аккаунт глобально
+                account_pool.ban_in_chat(acc.session_name, chat_id)
                 self.set_cooldown(acc.session_name, self.account_cooldown_seconds)
                 continue
 
             except FloodWaitError as e:
                 # Никогда не урезаем реальное ожидание Telegram!
+                # Временный 429 не должен навсегда деактивировать аккаунт глобально.
                 raw_wait = int(getattr(e, "seconds", 0) or 0)
                 wait = (raw_wait + 5) if raw_wait > 0 else self.flood_wait_backoff
                 self.logger.warning("FloodWait для %s: %d сек (%d/%d) — ротация на другой аккаунт",
                                     acc.name, wait, attempt, max_retries)
-                account_pool.mark_failed(
-                    acc.session_name,
-                    error_code=429,
-                    max_failures=self.max_consecutive_failures,
-                )
                 self.set_cooldown(acc.session_name, wait)
                 continue
 
             except RPCError as e:
                 code = getattr(e, "code", None)
                 if code in (403, 429):
-                    account_pool.mark_failed(
-                        acc.session_name,
-                        error_code=code,
-                        chat_id=chat_id if code == 403 else None,
-                        max_failures=self.max_consecutive_failures,
-                    )
                     if code == 403:
+                        account_pool.ban_in_chat(acc.session_name, chat_id)
                         self.set_cooldown(acc.session_name, self.account_cooldown_seconds)
                     else:
                         self.set_cooldown(acc.session_name, self.flood_wait_backoff)
@@ -541,14 +536,23 @@ class AccountOrchestrator:
     @staticmethod
     async def _send(client: TelegramClient, chat_id: int, message: str,
                     media_path=None, media_filename=None):
-        from pathlib import Path
         if media_path and media_filename:
-            file_path = Path(media_path) / media_filename
-            if file_path.exists():
-                await client.send_file(chat_id, file_path, caption=message)
-            else:
-                logger.warning("Медиа %s не найдено — отправляю только текст", file_path)
-                await client.send_message(chat_id, message)
+            name = str(media_filename).strip()
+            if (
+                not name
+                or Path(name).name != name
+                or "/" in name
+                or "\\" in name
+                or ".." in Path(name).parts
+            ):
+                raise ValueError(f"Недопустимое имя медиафайла: {media_filename!r}")
+            base_dir = Path(media_path).resolve()
+            file_path = (base_dir / name).resolve()
+            if file_path.parent != base_dir:
+                raise ValueError(f"Путь к медиафайлу выходит за пределы каталога: {media_filename!r}")
+            if not file_path.is_file():
+                raise FileNotFoundError(f"Медиафайл не найден: {file_path}")
+            await client.send_file(chat_id, file_path, caption=message)
         else:
             await client.send_message(chat_id, message)
 

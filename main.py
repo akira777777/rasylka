@@ -19,13 +19,24 @@ def load_env_file(path=".env"):
     if not os.path.exists(path):
         return
     try:
+        from dotenv import load_dotenv
+        load_dotenv(dotenv_path=path, override=False)
+        return
+    except ImportError:
+        pass
+    try:
         with open(path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
                 key, value = line.split("=", 1)
-                os.environ.setdefault(key.strip(), value.strip())
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                os.environ.setdefault(key.strip(), value)
     except Exception as e:
         logging.warning("Не удалось загрузить .env: %s", e)
 
@@ -124,8 +135,21 @@ async def _pipeline_mode(live: bool):
                 logger.warning("Аварийная остановка (HALT) — цикл приостановлен")
                 await asyncio.sleep(30)
                 continue
-            config = load_config()
+            try:
+                config = load_config(strict=live)
+            except Exception as e:
+                logger.error("Ошибка загрузки config.json (%s) — live-цикл приостановлен (fail-closed)", e)
+                await asyncio.sleep(30)
+                continue
+            if live and not config:
+                logger.error("config.json пуст или отсутствует — live-цикл приостановлен (fail-closed)")
+                await asyncio.sleep(30)
+                continue
             anti_ban = config.get("anti_ban", {}) if isinstance(config, dict) else {}
+            if live and not anti_ban:
+                logger.error("В config.json отсутствует секция anti_ban — live-цикл приостановлен (fail-closed)")
+                await asyncio.sleep(30)
+                continue
             stealth_mode = bool(config.get("stealth_mode", False)) if isinstance(config, dict) else False
             pause = float(config.get("pause_between_messages", 60)) if live and isinstance(config, dict) else 0.0
             jitter = float(anti_ban.get("random_jitter_seconds", 45)) if (live and stealth_mode) else 0.0

@@ -1,7 +1,9 @@
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -45,14 +47,24 @@ def save_config(config, file_path="config.json"):
     temp_path = None
     try:
         target = Path(file_path).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=target.parent, delete=False
+            mode="w", encoding="utf-8", dir=str(target.parent), delete=False
         ) as f:
             temp_path = Path(f.name)
             json.dump(config, f, indent=4, ensure_ascii=False, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temp_path, target)
+        delay = 0.02
+        for attempt in range(6):
+            try:
+                os.replace(temp_path, target)
+                break
+            except PermissionError:
+                if attempt + 1 >= 6:
+                    raise
+                time.sleep(delay)
+                delay = min(0.5, delay * 2)
         temp_path = None
         return True
     except Exception as e:
@@ -82,10 +94,8 @@ def resolve_session_path(session_name=None, config=None) -> str:
     return str(sessions_dir / p.name)
 
 
-def setup_logging(log_file="broadcast_bot.log"):
-    """Настраивает логирование в файл и консоль."""
-    import logging
-
+def setup_logging(log_file="broadcast_bot.log", max_bytes=10 * 1024 * 1024, backup_count=5):
+    """Настраивает ротируемое логирование в файл и консоль (единый root logger)."""
     console_formatter = logging.Formatter(
         "%(asctime)s - %(levelname)s - %(message)s", datefmt="%H:%M:%S"
     )
@@ -93,20 +103,37 @@ def setup_logging(log_file="broadcast_bot.log"):
         "[%(asctime)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
     )
 
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(console_formatter)
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    target_path = str(Path(log_file).resolve())
+    has_file = any(
+        isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", None) == target_path
+        for h in root_logger.handlers
+    )
+    has_console = any(
+        type(h) is logging.StreamHandler for h in root_logger.handlers
+    )
 
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(file_formatter)
+    if not has_console:
+        console_handler = logging.StreamHandler()
+        console_handler.setLevel(logging.INFO)
+        console_handler.setFormatter(console_formatter)
+        root_logger.addHandler(console_handler)
+
+    if not has_file:
+        file_handler = RotatingFileHandler(
+            log_file,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(file_formatter)
+        root_logger.addHandler(file_handler)
+
+    # Подавляем избыточный шум от Telethon
+    logging.getLogger("telethon").setLevel(logging.WARNING)
 
     logger = logging.getLogger("broadcast_bot")
     logger.setLevel(logging.INFO)
-
-    # Избегаем дублирования обработчиков при повторном вызове
-    if not logger.handlers:
-        logger.addHandler(console_handler)
-        logger.addHandler(file_handler)
-
     return logger

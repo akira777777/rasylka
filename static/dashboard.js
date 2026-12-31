@@ -361,7 +361,7 @@ async function removeAccount(sessionName) {
 async function resetAllAccounts() {
     if (!confirm('Сбросить ВСЕ аккаунты в активное состояние? Это снимет блокировки и cooldown.')) return;
     try {
-        const result = await callApi('accounts/reset', 'POST');
+        const result = await callApi('accounts/reset', 'POST', { all: true });
         showAlert('success', result.message);
         loadAccounts();
         checkStatus();

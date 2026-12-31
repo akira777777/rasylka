@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from telethon import TelegramClient
-from telethon.errors import FloodWaitError, RPCError, UserAlreadyParticipantError
+from telethon.errors import FloodWaitError, RPCError, UnauthorizedError, UserAlreadyParticipantError
 from telethon.tl.functions.channels import JoinChannelRequest
 
 from config_loader import load_config, save_config
@@ -16,11 +16,16 @@ logger = logging.getLogger(__name__)
 
 
 def _get_telethon_api_id() -> int:
-    return int(os.getenv("TELETHON_API_ID") or os.getenv("API_ID") or "0")
+    raw = (os.getenv("TELETHON_API_ID") or os.getenv("API_ID") or "0").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        logger.error("Некорректное значение TELETHON_API_ID/API_ID: ожидается целое число")
+        return 0
 
 
 def _get_telethon_api_hash() -> str:
-    return os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH") or ""
+    return (os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH") or "").strip()
 
 
 class TelegramAccount:
@@ -84,7 +89,11 @@ class TelegramAccount:
             self._connected = False
             self._client_loop = None
         if self._connected and self.client:
-            return self.client
+            is_conn_fn = getattr(self.client, "is_connected", None)
+            if not callable(is_conn_fn) or is_conn_fn():
+                return self.client
+            logger.warning("Сессия %s потеряла соединение — переподключаем", self.session_name)
+            self._connected = False
         # Не открывать второй SQLite-хендл на тот же .session файл
         if self.client is not None:
             try:
@@ -107,6 +116,9 @@ class TelegramAccount:
         self._client_loop = loop
         try:
             await self.client.connect()
+            is_auth_fn = getattr(self.client, "is_user_authorized", None)
+            if callable(is_auth_fn) and not await is_auth_fn():
+                raise UnauthorizedError(request=None)
         except (Exception, asyncio.CancelledError):
             try:
                 await self.disconnect()

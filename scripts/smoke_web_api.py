@@ -1,6 +1,7 @@
 """Смоук веб-API: проверяет ключевые эндпоинты работающего сервера на :8081."""
 import json
 import os
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -63,3 +64,5 @@ for name, ok in checks:
         failed += 1
     print(f"[{mark}] {name}" + ("" if ok is True else f" -> {ok}"))
 print(f"итого: {len(checks) - failed}/{len(checks)}")
+if failed:
+    sys.exit(1)

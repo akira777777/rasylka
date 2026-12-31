@@ -32,8 +32,11 @@ def check_setup():
     config_path = ROOT / "config.json"
     if config_path.exists():
         try:
-            config = load_config(str(config_path))
-            print("[OK] config.json загружен корректно!")
+            config = load_config(str(config_path), strict=True)
+            if not config:
+                errors.append("[ERR] config.json пуст!")
+            else:
+                print("[OK] config.json загружен корректно!")
 
             required_keys = ["interval_hours", "chat_ids"]
             for key in required_keys:

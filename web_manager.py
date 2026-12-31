@@ -1,12 +1,9 @@
 import asyncio
 import hmac
-import json
 import logging
 import math
 import os
 import re
-import subprocess
-import sys
 import threading
 import time
 from functools import wraps
@@ -26,12 +23,52 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger("web_manager")
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # 2 MB limit
 _config_write_lock = threading.Lock()
+_broadcast_lock = threading.Lock()
 _master_action_lock = threading.Lock()
 _pending_logins_lock = threading.Lock()
 _pending_logins: dict[str, dict] = {}
 _PENDING_LOGIN_TTL_SECONDS = 600
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+@app.after_request
+def _add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+@app.errorhandler(404)
+def _handle_404(err):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Не найдено"}), 404
+    return err
+
+
+@app.errorhandler(405)
+def _handle_405(err):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Метод не поддерживается"}), 405
+    return err
+
+
+@app.errorhandler(413)
+def _handle_413(err):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Слишком большой запрос"}), 413
+    return err
+
+
+@app.errorhandler(500)
+def _handle_500(err):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Внутренняя ошибка сервера"}), 500
+    return err
 
 # Глобальное состояние веб-менеджера
 _broadcast_thread = None
@@ -240,19 +277,25 @@ def _init_account_pool():
 
 
 _init_account_pool()
-if not os.getenv("WEB_ADMIN_TOKEN", "").strip():
-    logger.warning(
-        "WEB_ADMIN_TOKEN не задан — API веб-панели открыто без авторизации (установите WEB_ADMIN_TOKEN)."
-    )
 
 
 def require_auth(f):
-    """Защита API-эндпоинтов через WEB_ADMIN_TOKEN (если задан в окружении)."""
+    """Защита API-эндпоинтов через WEB_ADMIN_TOKEN.
+
+    Fail-closed при отсутствии токена для любых не-loopback клиентов
+    (включая запросы через reverse proxy с X-Forwarded-For / X-Real-IP).
+    """
     @wraps(f)
     def decorated(*args, **kwargs):
         expected = os.getenv("WEB_ADMIN_TOKEN", "").strip()
         if not expected:
-            return f(*args, **kwargs)
+            remote = (request.remote_addr or "").strip().lower()
+            has_proxy_hdr = bool(
+                request.headers.get("X-Forwarded-For") or request.headers.get("X-Real-IP")
+            )
+            if remote in ("127.0.0.1", "::1") and not has_proxy_hdr:
+                return f(*args, **kwargs)
+            return jsonify({"error": "Unauthorized: WEB_ADMIN_TOKEN is required"}), 401
         provided = (
             request.headers.get("X-API-Key", "").strip()
             or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
@@ -399,6 +442,12 @@ def index():
     return render_template("dashboard.html")
 
 
+@app.route("/api/health", methods=["GET"])
+def health_check():
+    """Лёгкая проверка доступности веб-сервера без авторизации."""
+    return jsonify({"status": "ok"}), 200
+
+
 @app.route("/api/status", methods=["GET"])
 @require_auth
 def get_status():
@@ -455,8 +504,13 @@ def _validate_config_update(data):
 
     if "main_message" in data and not isinstance(data["main_message"], str):
         raise ValueError("Сообщение должно быть текстом.")
-    if data.get("media_filename") is not None and not isinstance(data["media_filename"], str):
-        raise ValueError("Имя медиафайла должно быть текстом.")
+    if "media_filename" in data:
+        raw_media = data["media_filename"]
+        if raw_media is not None:
+            if not isinstance(raw_media, str):
+                raise ValueError("Имя медиафайла должно быть текстом.")
+            if raw_media.strip():
+                _validate_media_filename(raw_media)
     if "stealth_mode" in data and not isinstance(data["stealth_mode"], bool):
         raise ValueError("Значение переключателя должно быть true или false.")
 
@@ -512,63 +566,64 @@ def start_broadcast():
     """Запускает цикл рассылки в фоновом потоке."""
     global _broadcast_thread, _broadcast_stop_event
 
-    if _broadcast_thread is not None and _broadcast_thread.is_alive():
-        return jsonify({"message": "Рассылка уже запущена."}), 400
+    with _broadcast_lock:
+        if _broadcast_thread is not None and _broadcast_thread.is_alive():
+            return jsonify({"message": "Рассылка уже запущена."}), 400
 
-    data = request.get_json(silent=True) or {}
+        data = request.get_json(silent=True) or {}
 
-    # Реальная отправка — только по явной команде оператора (live=true + BROADCAST_LIVE=1)
-    from guards import check_global
-    from store import PipelineStore
-    store = PipelineStore()
-    guard = check_global(store)
-    if not guard.ok:
-        return jsonify({"error": f"Отправка заблокирована: {guard.reason}"}), 403
-    if not data.get("live") or os.getenv("BROADCAST_LIVE", "").strip() != "1":
-        return jsonify({
-            "error": "Реальная отправка выключена (dry-run по умолчанию). "
-                     "Установите BROADCAST_LIVE=1 в окружении и передайте live=true — "
-                     "это отдельная команда оператора."
-        }), 403
+        # Реальная отправка — только по явной команде оператора (live=true + BROADCAST_LIVE=1)
+        from guards import check_global
+        from store import PipelineStore
+        store = PipelineStore()
+        guard = check_global(store)
+        if not guard.ok:
+            return jsonify({"error": f"Отправка заблокирована: {guard.reason}"}), 403
+        if not data.get("live") or os.getenv("BROADCAST_LIVE", "").strip() != "1":
+            return jsonify({
+                "error": "Реальная отправка выключена (dry-run по умолчанию). "
+                         "Установите BROADCAST_LIVE=1 в окружении и передайте live=true — "
+                         "это отдельная команда оператора."
+            }), 403
 
-    config = load_config()
-    raw_message = data.get("message")
-    message = config.get("main_message", "") if raw_message is None else raw_message
-    if not isinstance(message, str):
-        return jsonify({"error": "message должен быть строкой."}), 400
-    try:
-        interval_hours = _parse_finite_float(
-            data.get("interval_hours", config.get("interval_hours", 4)),
-            "interval_hours",
-            min_value=0.0,
-            strict_min=True,
+        config = load_config()
+        raw_message = data.get("message")
+        message = config.get("main_message", "") if raw_message is None else raw_message
+        if not isinstance(message, str):
+            return jsonify({"error": "message должен быть строкой."}), 400
+        try:
+            interval_hours = _parse_finite_float(
+                data.get("interval_hours", config.get("interval_hours", 4)),
+                "interval_hours",
+                min_value=0.0,
+                strict_min=True,
+            )
+            pause_between_messages = _parse_finite_float(
+                data.get("pause_between_messages", config.get("pause_between_messages", 60.0)),
+                "pause_between_messages",
+                min_value=0.0,
+                strict_min=False,
+            )
+            media_path_obj = _validate_media_path(data.get("media_path"))
+            raw_media_filename = data.get("media_filename") if "media_filename" in data else config.get("media_filename")
+            media_filename = _validate_media_filename(raw_media_filename, base_dir=media_path_obj)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        media_path = str(media_path_obj)
+        stealth_mode = bool(data.get("stealth_mode", config.get("stealth_mode", True)))
+
+        chat_ids = config.get("chat_ids", [])
+        if not chat_ids:
+            return jsonify({"error": "Нет настроенных chat_ids в config.json"}), 400
+
+        _broadcast_stop_event = threading.Event()
+        _broadcast_thread = threading.Thread(
+            target=_run_broadcast_async,
+            args=(message, media_path, media_filename, _broadcast_stop_event,
+                  interval_hours, stealth_mode, pause_between_messages),
+            daemon=True,
         )
-        pause_between_messages = _parse_finite_float(
-            data.get("pause_between_messages", config.get("pause_between_messages", 60.0)),
-            "pause_between_messages",
-            min_value=0.0,
-            strict_min=False,
-        )
-        media_path_obj = _validate_media_path(data.get("media_path"))
-        raw_media_filename = data.get("media_filename") if "media_filename" in data else config.get("media_filename")
-        media_filename = _validate_media_filename(raw_media_filename, base_dir=media_path_obj)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    media_path = str(media_path_obj)
-    stealth_mode = bool(data.get("stealth_mode", config.get("stealth_mode", True)))
-
-    chat_ids = config.get("chat_ids", [])
-    if not chat_ids:
-        return jsonify({"error": "Нет настроенных chat_ids в config.json"}), 400
-
-    _broadcast_stop_event = threading.Event()
-    _broadcast_thread = threading.Thread(
-        target=_run_broadcast_async,
-        args=(message, media_path, media_filename, _broadcast_stop_event,
-              interval_hours, stealth_mode, pause_between_messages),
-        daemon=True,
-    )
-    _broadcast_thread.start()
+        _broadcast_thread.start()
 
     logger.info("Рассылка запущена через веб-интерфейс")
     return jsonify({
@@ -584,10 +639,12 @@ def stop_broadcast():
     """Останавливает цикл рассылки."""
     global _broadcast_stop_event, _broadcast_thread
 
-    if _broadcast_stop_event is None:
-        return jsonify({"message": "Рассылка не запущена."}), 400
-
-    _broadcast_stop_event.set()
+    with _broadcast_lock:
+        if _broadcast_stop_event is None or (
+            _broadcast_thread is not None and not _broadcast_thread.is_alive()
+        ):
+            return jsonify({"message": "Рассылка не запущена."}), 400
+        _broadcast_stop_event.set()
     logger.info("Запрошена остановка рассылки через веб-интерфейс")
     return jsonify({"message": "Остановка рассылки запрошена."}), 200
 
@@ -626,15 +683,17 @@ def remove_account():
 @app.route("/api/accounts/reset", methods=["POST"])
 @require_auth
 def reset_accounts():
-    """Сбрасывает все аккаунты в активное состояние."""
-    data = request.get_json(silent=True) or {}
-    session_name = data.get("session_name", "")
+    """Сбрасывает указанный аккаунт или все аккаунты (только при явном all=true)."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Передайте JSON с session_name или all: true."}), 400
+    session_name = (data.get("session_name") or "").strip() if isinstance(data.get("session_name"), str) else ""
     try:
         if session_name:
             account_pool.reset_account(session_name)
             orchestrator.clear_cooldown(session_name)
             return jsonify({"message": f"Аккаунт {session_name} сброшен."}), 200
-        else:
+        elif data.get("all") is True:
             for acc in account_pool.accounts:
                 acc.is_active = True
                 acc.failure_count = 0
@@ -642,9 +701,28 @@ def reset_accounts():
                 orchestrator.clear_cooldown(acc.session_name)
             account_pool._persist_state()
             return jsonify({"message": "Все аккаунты сброшены."}), 200
+        else:
+            return jsonify({"error": "Укажите session_name или передайте {\"all\": true} для сброса всех аккаунтов."}), 400
     except Exception as e:
         logger.exception("Ошибка сброса аккаунтов")
         return jsonify({"error": str(e)}), 500
+
+
+def _read_log_tail(log_file: str, lines: int, max_bytes: int = 2 * 1024 * 1024) -> list[str]:
+    """Читает последние lines строк из файла с конца без загрузки всего файла в память."""
+    with open(log_file, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        read_len = min(size, max_bytes)
+        f.seek(size - read_len, os.SEEK_SET)
+        chunk = f.read(read_len)
+    if size > read_len:
+        # Отбрасываем потенциально неполную первую строку при чтении из середины
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            chunk = chunk[nl + 1:]
+    text = chunk.decode("utf-8", errors="replace")
+    return text.splitlines(keepends=True)[-lines:]
 
 
 @app.route("/api/logs", methods=["GET"])
@@ -659,9 +737,7 @@ def get_logs():
         log_file = "broadcast_bot.log"
         if not os.path.exists(log_file):
             return jsonify({"logs": []}), 200
-        with open(log_file, "r", encoding="utf-8") as f:
-            all_lines = f.readlines()
-        return jsonify({"logs": all_lines[-lines:]}), 200
+        return jsonify({"logs": _read_log_tail(log_file, lines)}), 200
     except Exception as e:
         logger.exception("Ошибка чтения логов")
         return jsonify({"error": str(e)}), 500
@@ -1476,8 +1552,20 @@ def pipeline_permission_revoke(permission_id):
 
 if __name__ == "__main__":
     host = os.getenv("WEB_HOST", "127.0.0.1")
-    port = int(os.getenv("WEB_PORT", "8081"))
+    try:
+        port = int(os.getenv("WEB_PORT", "8081"))
+    except ValueError:
+        raise SystemExit("Некорректный WEB_PORT: ожидается целое число.")
     debug = os.getenv("WEB_DEBUG", "").strip() == "1"
     check_auth_config(host)
-    print(f"Starting Web Manager on http://{host}:{port} ...")
-    app.run(host=host, port=port, debug=debug)
+    if debug:
+        logger.warning("WEB_DEBUG=1 включён — НЕ используйте в продакшене!")
+        app.run(host=host, port=port, debug=True)
+    else:
+        try:
+            from waitress import serve
+            logger.info("Starting Web Manager (waitress) on http://%s:%d ...", host, port)
+            serve(app, host=host, port=port, threads=8)
+        except ImportError:
+            logger.warning("waitress не установлен — запуск через встроенный сервер Flask.")
+            app.run(host=host, port=port, debug=False, use_reloader=False)
