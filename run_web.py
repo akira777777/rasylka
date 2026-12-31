@@ -1,6 +1,6 @@
 import os
 
-os.chdir(r"C:\Users\fear7\OneDrive\Desktop\Рассылка")
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 from web_manager import app
 
