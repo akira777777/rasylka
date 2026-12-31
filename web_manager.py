@@ -152,7 +152,8 @@ async def _broadcast_cycle(chat_ids, message, media_path, media_filename, stop_e
             break
         logger.info("Начинаем цикл рассылки (%d чатов)...", len(chat_ids))
         ok_count = 0
-        for chat_id in chat_ids:
+        jitter_s = int(config.get("anti_ban", {}).get("random_jitter_seconds", 45))
+        for idx, chat_id in enumerate(chat_ids):
             if stop_event.is_set():
                 break
             success = await orchestrator.send_to_chat(
@@ -163,11 +164,20 @@ async def _broadcast_cycle(chat_ids, message, media_path, media_filename, stop_e
             )
             if success:
                 ok_count += 1
-            # stealth-пауза между чатами
-            if stealth_mode:
+            # stealth-пауза между чатами (кроме последнего)
+            if idx + 1 < len(chat_ids) and not stop_event.is_set():
                 pause = float(pause_between_messages)
-                jitter = random.uniform(0, pause)
-                await asyncio.sleep(pause + jitter)
+                if pause > 0:
+                    delay = (
+                        max(1.0, pause + random.uniform(-jitter_s, jitter_s))
+                        if stealth_mode
+                        else pause
+                    )
+                    slept_msg = 0.0
+                    while slept_msg < delay and not stop_event.is_set():
+                        chunk = min(5.0, delay - slept_msg)
+                        await asyncio.sleep(chunk)
+                        slept_msg += chunk
 
         logger.info("Цикл завершён: успешно %d из %d.", ok_count, len(chat_ids))
 
@@ -176,8 +186,8 @@ async def _broadcast_cycle(chat_ids, message, media_path, media_filename, stop_e
 
         wait_seconds = interval_hours * 3600
         if stealth_mode:
-            jitter = random.randint(-60, 300)
-            wait_seconds = max(60, wait_seconds + jitter)
+            cycle_jitter = max(60, jitter_s)
+            wait_seconds = max(60, wait_seconds + random.randint(-cycle_jitter, cycle_jitter * 2))
 
         logger.info("Следующая рассылка через %.1f минут...", wait_seconds / 60)
 
@@ -366,14 +376,14 @@ def start_broadcast():
                      "это отдельная команда оператора."
         }), 403
 
+    config = load_config()
     message = data.get("message", "")
     media_path = data.get("media_path", "./content/")
     media_filename = data.get("media_filename", None)
-    interval_hours = float(data.get("interval_hours", 3))
-    stealth_mode = bool(data.get("stealth_mode", True))
-    pause_between_messages = float(data.get("pause_between_messages", 1.0))
+    interval_hours = float(data.get("interval_hours", config.get("interval_hours", 4)))
+    stealth_mode = bool(data.get("stealth_mode", config.get("stealth_mode", True)))
+    pause_between_messages = float(data.get("pause_between_messages", config.get("pause_between_messages", 60.0)))
 
-    config = load_config()
     chat_ids = config.get("chat_ids", [])
     if not chat_ids:
         return jsonify({"error": "Нет настроенных chat_ids в config.json"}), 400
@@ -429,12 +439,14 @@ def reset_accounts():
     try:
         if session_name:
             account_pool.reset_account(session_name)
+            orchestrator.clear_cooldown(session_name)
             return jsonify({"message": f"Аккаунт {session_name} сброшен."}), 200
         else:
             for acc in account_pool.accounts:
                 acc.is_active = True
                 acc.failure_count = 0
                 acc.banned_in_chats.clear()
+                orchestrator.clear_cooldown(acc.session_name)
             account_pool._persist_state()
             return jsonify({"message": "Все аккаунты сброшены."}), 200
     except Exception as e:

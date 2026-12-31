@@ -193,6 +193,7 @@ async def run_queue(store: PipelineStore,
                     worker_id: Optional[str] = None,
                     max_tasks: Optional[int] = None,
                     poll_seconds: float = 2.0,
+                    inter_task_delay: float = 0.0,
                     stop_check: Optional[Callable[[], bool]] = None) -> int:
     """Воркер очереди: забирает задания через claim_task и выполняет их.
 
@@ -214,9 +215,24 @@ async def run_queue(store: PipelineStore,
                 break
             await asyncio.sleep(poll_seconds)
             continue
-        try:
-            client = None if not live else await client_provider(task.account_session)
-            if live and client is None:
+
+        # Подключение клиента отделено от отправки: ошибка connect() НЕ должна
+        # переводить задание в unknown, так как вызов Telegram send не выполнялся.
+        client = None
+        if live:
+            try:
+                client = await client_provider(task.account_session)
+            except Exception as e:
+                logger.warning("Не удалось подключить клиент %s для задания %s: %s",
+                               task.account_session, task.id, e)
+                task.status = "queued"
+                task.run_after = time.time() + 30
+                task.worker_id = None
+                task.last_error = f"connect error: {type(e).__name__}: {e}"
+                task.block_reason = "ошибка подключения клиента аккаунта"
+                store.update_task(task)
+                continue
+            if client is None:
                 # Аккаунт недоступен — возвращаем задание в очередь без смены отправителя
                 task.status = "queued"
                 task.run_after = time.time() + 30
@@ -224,6 +240,8 @@ async def run_queue(store: PipelineStore,
                 task.block_reason = "клиент аккаунта недоступен"
                 store.update_task(task)
                 continue
+
+        try:
             await execute_task(store, task, client, live=live)
             processed += 1
         except Exception as e:  # защита воркера от падения на одном задании
@@ -236,6 +254,8 @@ async def run_queue(store: PipelineStore,
             processed += 1
         if max_tasks is not None and processed >= max_tasks:
             break
+        if inter_task_delay > 0 and (stop_check is None or not stop_check()):
+            await asyncio.sleep(inter_task_delay)
     return processed
 
 

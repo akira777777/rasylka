@@ -43,7 +43,20 @@ def check_global(store: PipelineStore) -> GuardResult:
     return GuardResult(True)
 
 
-def pre_send_check(store: PipelineStore, task: Task) -> GuardResult:
+def _is_night_hour(anti_ban: dict, hour: Optional[int] = None) -> bool:
+    if not anti_ban.get("avoid_night_sending", False):
+        return False
+    import time
+    h = time.localtime().tm_hour if hour is None else hour
+    start = int(anti_ban.get("stealth_hours_start", 22))
+    end = int(anti_ban.get("stealth_hours_end", 8))
+    if start > end:
+        return h >= start or h < end
+    return start <= h < end
+
+
+def pre_send_check(store: PipelineStore, task: Task, anti_ban: Optional[dict] = None,
+                   current_hour: Optional[int] = None) -> GuardResult:
     """Полная повторная проверка задания перед вызовом Telegram."""
 
     # 1. Аварийная остановка
@@ -104,6 +117,29 @@ def pre_send_check(store: PipelineStore, task: Task) -> GuardResult:
             f"частота исчерпана: {sent}/{perm.frequency_per_day} за сутки в чат {task.chat_id}",
             "paused",
         )
+
+    # 7. Антибан-лимиты (если передана секция anti_ban из config.json)
+    if anti_ban:
+        if _is_night_hour(anti_ban, hour=current_hour):
+            return GuardResult(False, "ночной режим (avoid_night_sending)", "paused")
+        acc_limit = int(anti_ban.get("daily_limit_per_account", 0) or 0)
+        if acc_limit > 0:
+            acc_sent = store.sent_today_by_account(task.account_session)
+            if acc_sent >= acc_limit:
+                return GuardResult(
+                    False,
+                    f"дневной лимит аккаунта {task.account_session} исчерпан: {acc_sent}/{acc_limit}",
+                    "paused",
+                )
+        total_limit = int(anti_ban.get("max_daily_messages_total", 0) or 0)
+        if total_limit > 0:
+            total_sent = store.sent_today_total()
+            if total_sent >= total_limit:
+                return GuardResult(
+                    False,
+                    f"глобальный дневной лимит исчерпан: {total_sent}/{total_limit}",
+                    "paused",
+                )
 
     return GuardResult(True)
 

@@ -135,16 +135,20 @@ class AccountOrchestrator:
         return self.chat_to_account.get(chat_id)
 
     def rebalance_chats(self):
-        """Перераспределяет чаты между активными аккаунтами равномерно (кроме мастера)."""
+        """Перераспределяет чаты между активными аккаунтами равномерно (кроме мастера), учитывая баны в чатах."""
         accounts = [a for a in account_pool.accounts if a.is_active and not a.is_master]
         if not accounts:
             logger.warning("Нет рабочих аккаунтов для перераспределения чатов")
             return
         chat_ids = list(self.chat_to_account.keys())
         self.chat_to_account.clear()
-        for idx, chat_id in enumerate(chat_ids):
-            acc = accounts[idx % len(accounts)]
+        assigned_count = {a.session_name: 0 for a in accounts}
+        for chat_id in chat_ids:
+            eligible = [a for a in accounts if not a.is_banned_in_chat(chat_id)]
+            pool = eligible or accounts
+            acc = min(pool, key=lambda a: (assigned_count[a.session_name], a.daily_sent))
             self.chat_to_account[chat_id] = acc.session_name
+            assigned_count[acc.session_name] += 1
         self._persist_state()
         logger.info("Чаты перераспределены между %d рабочими аккаунтами", len(accounts))
 
@@ -401,7 +405,7 @@ class AccountOrchestrator:
     def get_stats(self) -> dict:
         total_chats = len(self.chat_to_account)
         accounts_stats = account_pool.get_stats()
-        total_sent = sum(a.daily_sent for a in account_pool.accounts)
+        total_sent = sum(a.daily_sent for a in account_pool.accounts if not a.is_master)
         return {
             "total_chats_assigned": total_chats,
             "total_sent_today": total_sent,
@@ -433,8 +437,11 @@ class AccountOrchestrator:
             if not guard.ok:
                 self.logger.warning("Отправка в чат %s заблокирована: %s", chat_id, guard.reason)
                 return False
-        except Exception:
-            pass  # хранилище недоступно — не блокируем legacy-путь жёстко
+        except Exception as e:
+            self.logger.warning("Ошибка проверки check_global для чата %s: %s", chat_id, e)
+            if Path("HALT").exists():
+                self.logger.warning("Отправка в чат %s заблокирована: найден файл HALT", chat_id)
+                return False
 
         if self._is_night():
             self.logger.info("Ночной режим — пропуск чата %s", chat_id)
@@ -444,6 +451,9 @@ class AccountOrchestrator:
         tried: set[str] = set()
 
         while attempt < max_retries:
+            if Path("HALT").exists():
+                self.logger.warning("Отправка в чат %s остановлена: найден файл HALT", chat_id)
+                return False
             attempt += 1
             acc = self.pick_account(exclude_chat_id=chat_id)
             if not acc:
@@ -458,44 +468,65 @@ class AccountOrchestrator:
                 client = await self._get_client(acc)
                 await self._send(client, chat_id, message, media_path, media_filename)
 
-                # Успех — закрепляем аккаунт за чатом
+                # Успех — закрепляем аккаунт за чатом и сохраняем состояние пула
                 self.assign_account_to_chat(chat_id, acc.session_name)
-                acc.mark_success()
+                account_pool.mark_success(acc.session_name)
                 self.logger.info("Сообщение в чат %s через %s", chat_id, acc.name)
                 return True
 
-            except ChatWriteForbiddenError as e:
+            except ChatWriteForbiddenError:
                 self.logger.warning("%s не может писать в чат %s (бан). Ротация.", acc.name, chat_id)
-                acc.ban_in_chat(chat_id)
-                acc.mark_failed(error_code=403)
+                account_pool.mark_failed(
+                    acc.session_name,
+                    error_code=403,
+                    chat_id=chat_id,
+                    max_failures=self.max_consecutive_failures,
+                )
                 self.set_cooldown(acc.session_name, self.account_cooldown_seconds)
                 continue
 
             except FloodWaitError as e:
-                wait = getattr(e, "seconds", self.flood_wait_backoff)
-                wait = min(wait, self.flood_wait_backoff)
-                self.logger.warning("FloodWait для %s: %d сек (%d/%d)",
+                # Никогда не урезаем реальное ожидание Telegram!
+                raw_wait = int(getattr(e, "seconds", 0) or 0)
+                wait = (raw_wait + 5) if raw_wait > 0 else self.flood_wait_backoff
+                self.logger.warning("FloodWait для %s: %d сек (%d/%d) — ротация на другой аккаунт",
                                     acc.name, wait, attempt, max_retries)
-                acc.mark_failed(error_code=429)
+                account_pool.mark_failed(
+                    acc.session_name,
+                    error_code=429,
+                    max_failures=self.max_consecutive_failures,
+                )
                 self.set_cooldown(acc.session_name, wait)
-                await asyncio.sleep(min(wait, 60))
                 continue
 
             except RPCError as e:
                 code = getattr(e, "code", None)
                 if code in (403, 429):
-                    acc.mark_failed(error_code=code)
+                    account_pool.mark_failed(
+                        acc.session_name,
+                        error_code=code,
+                        chat_id=chat_id if code == 403 else None,
+                        max_failures=self.max_consecutive_failures,
+                    )
                     if code == 403:
-                        acc.ban_in_chat(chat_id)
                         self.set_cooldown(acc.session_name, self.account_cooldown_seconds)
+                    else:
+                        self.set_cooldown(acc.session_name, self.flood_wait_backoff)
                     continue
                 self.logger.warning("RPC ошибка для %s в чате %s: %s", acc.name, chat_id, e)
-                acc.mark_failed(error_code=code)
+                account_pool.mark_failed(
+                    acc.session_name,
+                    error_code=code,
+                    max_failures=self.max_consecutive_failures,
+                )
                 return False
 
             except Exception as e:
                 self.logger.error("Ошибка отправки в %s через %s: %s", chat_id, acc.name, e)
-                acc.mark_failed()
+                account_pool.mark_failed(
+                    acc.session_name,
+                    max_failures=self.max_consecutive_failures,
+                )
                 return False
 
         self.logger.error("Все попытки для чата %s исчерпаны", chat_id)
@@ -514,6 +545,7 @@ class AccountOrchestrator:
             if file_path.exists():
                 await client.send_file(chat_id, file_path, caption=message)
             else:
+                logger.warning("Медиа %s не найдено — отправляю только текст", file_path)
                 await client.send_message(chat_id, message)
         else:
             await client.send_message(chat_id, message)

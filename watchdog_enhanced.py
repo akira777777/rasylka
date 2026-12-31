@@ -30,6 +30,7 @@ except ImportError:
 # Файлы для мониторинга
 MAIN_SCRIPT = "main.py"
 LOG_FILE = "bot_watchdog.log"
+MAIN_LOG_FILE = "broadcast_bot.log"
 PID_FILE = "bot_running.pid"
 TOKENS_BACKUP = "backup_tokens.txt"
 
@@ -157,7 +158,7 @@ def main():
                 # Бот жив — проверяем сеть и логи
                 network_ok, latency = check_network()
 
-                last_error = parse_main_loop_log(LOG_FILE)
+                last_error = parse_main_loop_log(MAIN_LOG_FILE)
                 if last_error:
                     error_type, msg = last_error
                     log(f"📊 Последнее состояние: {error_type} — {msg[:60]}")
@@ -175,7 +176,7 @@ def main():
                 else:
                     log("🔴 PID-файл отсутствует. Запускаем бота впервые...")
 
-                issues = analyze_last_run(LOG_FILE, TOKENS_BACKUP)
+                issues = analyze_last_run(MAIN_LOG_FILE, TOKENS_BACKUP)
                 for issue_type, msg in issues[:3]:
                     emoji = "⚠️" if issue_type == "slow_network" else "🔄"
                     log(f"{emoji} {issue_type}: {msg}")

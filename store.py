@@ -111,10 +111,15 @@ class PipelineStore:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return data if isinstance(data, list) else []
-        except (OSError, json.JSONDecodeError) as e:
+            if not isinstance(data, list):
+                raise ValueError(f"Файл {path} повреждён: ожидался JSON-массив")
+            return data
+        except json.JSONDecodeError as e:
+            logger.error("Файл %s повреждён (JSON): %s — запись заблокирована, чтобы не стереть данные", path, e)
+            raise ValueError(f"Повреждён файл хранилища {path}: {e}") from e
+        except OSError as e:
             logger.error("Не удалось прочитать %s: %s", path, e)
-            return []
+            raise
 
     def _write(self, name: str, items: list) -> None:
         _atomic_write_json(self._path(name), items)
@@ -368,6 +373,33 @@ class PipelineStore:
             if d.get("chat_id") == chat_id and d.get("status") == "sent":
                 if float(d.get("sent_at") or 0) >= cutoff:
                     count += 1
+        return count
+
+    def sent_today_by_account(self, account_session: str) -> int:
+        """Сколько подтверждённых (не dry-run) публикаций сделал аккаунт за сутки."""
+        cutoff = time.time() - 86400
+        count = 0
+        for d in self._read("tasks"):
+            if (
+                d.get("account_session") == account_session
+                and d.get("status") == "sent"
+                and not d.get("dry_run")
+                and float(d.get("sent_at") or 0) >= cutoff
+            ):
+                count += 1
+        return count
+
+    def sent_today_total(self) -> int:
+        """Сколько подтверждённых (не dry-run) публикаций сделано всего за сутки."""
+        cutoff = time.time() - 86400
+        count = 0
+        for d in self._read("tasks"):
+            if (
+                d.get("status") == "sent"
+                and not d.get("dry_run")
+                and float(d.get("sent_at") or 0) >= cutoff
+            ):
+                count += 1
         return count
 
     # ------------------------------------------------------------------

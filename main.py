@@ -142,8 +142,13 @@ async def main_async():
     logger.info("=" * 50)
 
     if not live:
-        # Dry-run по умолчанию: конвейер без обращения к Telegram
-        await _pipeline_mode(live=False)
+        # Dry-run по умолчанию: конвейер без обращения к Telegram.
+        # Пишем PID, чтобы watchdog_enhanced.py не плодил дубликаты процессов.
+        write_pid(os.getpid())
+        try:
+            await _pipeline_mode(live=False)
+        finally:
+            remove_pid()
         return
 
     pid = os.getpid()
@@ -186,7 +191,12 @@ async def main_async():
             logger.info("Начинаем цикл рассылки (%d чатов, %d аккаунтов)...",
                         len(chat_ids), len(account_pool.accounts))
             ok_count = 0
-            for chat_id in chat_ids:
+            anti_ban = config.get("anti_ban", {})
+            base_pause = float(config.get("pause_between_messages", 60))
+            jitter_s = int(anti_ban.get("random_jitter_seconds", 45))
+            stealth_mode = bool(config.get("stealth_mode", False))
+
+            for idx, chat_id in enumerate(chat_ids):
                 if STOP_EVENT.is_set():
                     break
                 success = await orchestrator.send_to_chat(
@@ -197,6 +207,20 @@ async def main_async():
                 )
                 if success:
                     ok_count += 1
+
+                # Пауза между сообщениями (кроме последнего чата в цикле)
+                if idx + 1 < len(chat_ids) and not STOP_EVENT.is_set():
+                    if base_pause > 0:
+                        delay = (
+                            max(1.0, base_pause + random.uniform(-jitter_s, jitter_s))
+                            if stealth_mode
+                            else base_pause
+                        )
+                        slept_msg = 0.0
+                        while slept_msg < delay and not STOP_EVENT.is_set():
+                            chunk = min(5.0, delay - slept_msg)
+                            await asyncio.sleep(chunk)
+                            slept_msg += chunk
 
             logger.info("Цикл завершён: успешно %d из %d.", ok_count, len(chat_ids))
 
@@ -212,9 +236,9 @@ async def main_async():
                 break
 
             wait_seconds = interval_hours * 3600
-            if config.get("stealth_mode"):
-                jitter = random.randint(-60, 300)
-                wait_seconds = max(60, wait_seconds + jitter)
+            if stealth_mode:
+                cycle_jitter = max(60, jitter_s)
+                wait_seconds = max(60, wait_seconds + random.randint(-cycle_jitter, cycle_jitter * 2))
 
             logger.info("Следующая рассылка через %.1f минут...", wait_seconds / 60)
 

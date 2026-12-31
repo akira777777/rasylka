@@ -60,10 +60,11 @@ class TelegramAccount:
         self.failure_count = 0
         self.daily_sent += 1
 
-    def mark_failed(self, error_code: Optional[int] = None):
+    def mark_failed(self, error_code: Optional[int] = None, max_failures: int = 5):
         self.failure_count += 1
         self.last_error_at = time.time()
-        if self.failure_count >= 5:
+        threshold = max(1, int(max_failures))
+        if self.failure_count >= threshold:
             self.is_active = False
             logging.warning("Аккаунт %s деактивирован после %d подряд ошибок", self.name, self.failure_count)
 
@@ -184,7 +185,9 @@ class AccountPool:
     def get_available_account(self, exclude_chat_id: Optional[int] = None) -> Optional[TelegramAccount]:
         candidates = [
             a for a in self.accounts
-            if a.can_send() and (exclude_chat_id is None or not a.is_banned_in_chat(exclude_chat_id))
+            if not a.is_master
+            and a.can_send()
+            and (exclude_chat_id is None or not a.is_banned_in_chat(exclude_chat_id))
         ]
         if not candidates:
             return None
@@ -198,10 +201,15 @@ class AccountPool:
                 self._persist_state()
                 break
 
-    def mark_failed(self, session_name: str, error_code: Optional[int] = None, chat_id: Optional[int] = None):
+    def mark_failed(self, session_name: str, error_code: Optional[int] = None, chat_id: Optional[int] = None, max_failures: Optional[int] = None):
+        if max_failures is None:
+            try:
+                max_failures = int(load_config().get("anti_ban", {}).get("max_consecutive_failures", 5))
+            except Exception:
+                max_failures = 5
         for acc in self.accounts:
             if acc.session_name == session_name:
-                acc.mark_failed(error_code)
+                acc.mark_failed(error_code, max_failures=max_failures)
                 if chat_id is not None and error_code in (403,):
                     acc.ban_in_chat(chat_id)
                 self._persist_state()
@@ -287,6 +295,7 @@ class AccountPool:
             if existing is not None:
                 existing.session_file = str(sf)
                 existing.is_master = is_master
+                existing.daily_limit = daily_limit
                 continue
             self.add_account(
                 session_name=session_name,
