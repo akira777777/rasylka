@@ -32,27 +32,31 @@
 ### 3. **Stealth Mode (Скрытый режим)** 🌙
 **Где:** `config.json` → `"stealth_mode": true`
 **Как работает:**
-- Случайная задержка между сообщениями: `pause_between_messages` ± джиттер
-- Основной интервал между циклами: `interval_hours` ± 30-120 мин
-- **Результат:** Алгоритмы Telegram не видят "идеальный паттерн" рассылки!
+- Случайная задержка между сообщениями: `pause_between_messages` ± `random_jitter_seconds`
+- В legacy-режиме `interval_hours` варьируется с джиттером `cycle_jitter = max(60, random_jitter_seconds)` (диапазон от `-cycle_jitter` до `+2*cycle_jitter` сек)
+- По умолчанию `python main.py` работает в **конвейерном DRY-RUN режиме**; реальная отправка включается только через `BROADCAST_LIVE=1`
 
-### 4. **Cooldown и Ротация при ошибках** ⏸️
-**Где:** `orchestrator.py` → `pick_account()`, `set_cooldown()`
+### 4. **Cooldown, Ротация и Защита от спам-ограничений** ⏸️
+**Где:** `guards.py` + `sender.py` (конвейер) и `orchestrator.py` (legacy)
 **Как работает:**
-- При `ChatWriteForbiddenError` (бан в чате) — аккаунт на cooldown `account_cooldown_seconds` (600 сек)
-- При `FloodWaitError` — ожидание `retry_after` (макс `flood_wait_backoff_seconds`)
-- При 5+ подряд ошибок — аккаунт деактивируется до ручного сброса
-- Аккаунт в cooldown не участвует в ротации
+- При `FloodWaitError` / `FloodPremiumWaitError` / `FloodTestPhoneWaitError` ожидание Telegram **никогда не урезается** (`seconds + 5` в оркестраторе; пауза аккаунта в `data/pauses.json` в конвейере)
+- При `SLOWMODE_WAIT` ставится пауза на конкретный чат в `data/pauses.json`
+- При `PeerFloodError` / `UserRestrictedError` аккаунт в конвейере помечается `spambot_status="restricted"` и ставится на паузу 24 ч
+- При `UnauthorizedError` / `UserDeactivatedBanError` / `PhoneNumberBannedError` аккаунт деактивируется (`is_active=False`)
+- В legacy-оркестраторе временный `FloodWaitError` (429) НЕ деактивирует аккаунт навсегда; порог деактивации по подряд ошибкам — `anti_ban.max_consecutive_failures` (в текущем `config.json`: `3`)
+- Конвейер дополнительно проверяет: `HALT`, `owner_consent`, `spambot_status`, активное `Permission`, `human_check_status` (`not_required` / `verified`), отпечаток утверждённой кампании (`approved_fingerprint`) и `random_id`
 
 ### 5. **Enhanced Watchdog Monitor** 📺
 **Файл:** `watchdog_enhanced.py`
 **Как работает:**
-- Мониторинг процесса бота + авто-перезапуск
-- Контроль сети (если сеть упала — не перезапускаем мгновенно)
-- Анализ логов на ошибки сети/токенов
-- Плавный restart с рандомными задержками `30-180 сек`
+- Мониторинг процесса `main.py` по PID + проверке cmdline + авто-перезапуск
+- Уважает файл `HALT` (не перезапускает остановленного оператором бота)
+- Circuit breaker: не более 5 перезапусков за 15 минут
+- Контроль TCP-доступности Telegram DC
+- Чтение хвоста `broadcast_bot.log` без загрузки всего файла в память
+- Плавный restart с задержкой `30-180 сек`
 - **Как запустить:**
-```bash
+```powershell
 # Терминал 1 — Enhanced Watchdog:
 python watchdog_enhanced.py
 
@@ -61,12 +65,10 @@ python main.py
 ```
 
 ### 6. **Персистентное состояние** 💾
-**Файлы:** `account_state.json`, состояние оркестратора
-**Как работает:**
-- Назначение чатов аккаунтам сохраняется между запусками
-- Cooldown аккаунтов выживает после перезапуска
-- Статистика отправок (daily_sent) сохраняется
-- При старте бот продолжает с того же места
+**Файлы:**
+- Конвейер: `data/` (`registry.json`, `candidates.json`, `campaigns.json`, `tasks.json`, `pauses.json`, `events.json`) с атомарной записью и межпроцессными lock-файлами
+- Legacy: `account_state.json`, `orchestrator_state.json`
+**Важно:** не храните `data/` и `sessions/` внутри OneDrive/Dropbox. Для резервных копий используйте `python scripts/backup_state.py`.
 
 ### 7. **Ночной режим** 🌙
 **Где:** `config.json` → `anti_ban.avoid_night_sending: true`
@@ -78,11 +80,14 @@ python main.py
 
 ## 🎯 Как запустить с максимальной защитой:
 
-### Вариант А: Один терминал (просто)
-```bash
-python main.py
-# Бот сам перезапустится при остановке благодаря watchdog внутри!
+### Вариант А: Один терминал (только бот, без авто-перезапуска)
+```powershell
+python main.py           # DRY-RUN по умолчанию
+# Для реальной отправки:
+# $env:BROADCAST_LIVE = "1"; python main.py
 ```
+
+> Внутри `main.py` нет встроенного watchdog — для авто-перезапуска запускайте `watchdog_enhanced.py` отдельным терминалом (Вариант Б).
 
 ### Вариант Б: Два терминала (максимальная защита)
 
@@ -158,35 +163,34 @@ time.sleep(delay)  # перед перезапуском
 
 ## 📈 Мониторинг статуса бота:
 
-### Через веб-дашборд (http://localhost:8080):
-- Статус запуска (PID, alive)
-- Количество активных аккаунтов
-- Мастер-аккаунт
-- Детальная статистика по каждому аккаунту
+### Через веб-дашборд (http://127.0.0.1:8081):
+- Запуск: `python run_web.py` (использует `waitress`, если установлен)
+- Healthcheck (без токена): `http://127.0.0.1:8081/api/health`
+- Статус запуска (PID, alive), активные аккаунты, мастер-аккаунт, конвейер и логи
 
 ### Через API:
 ```bash
-curl -H "X-API-Key: your_token" http://localhost:8080/api/status
-curl -H "X-API-Key: your_token" http://localhost:8080/api/orchestrator/stats
+curl -H "X-API-Key: your_token" http://127.0.0.1:8081/api/status
+curl -H "X-API-Key: your_token" http://127.0.0.1:8081/api/orchestrator/stats
 ```
 
-### Через логи:
-- `broadcast_bot.log` — основной лог бота
+### Через логи (с ротацией 10 МБ × 5):
+- `broadcast_bot.log` — основной лог бота и модулей
 - `bot_watchdog.log` — лог watchdog'а
 
 ---
 
-## 🎯 Итоговая конфигурация для максимальной защиты:
+## 🎯 Текущая конфигурация `config.json`:
 
 | Параметр | Значение | Эффект |
 |----------|----------|--------|
-| Рабочих аккаунтов | 2-5 | Распределение нагрузки |
-| `daily_limit_per_account` | 20-30 | Не спамим с одного аккаунта |
-| `max_daily_messages_total` | 150-200 | Глобальный потолок |
-| `stealth_mode` | `true` | Случайные задержки ±30-120 мин |
-| **Enhanced Watchdog** | Запущен параллельно | Авто-перезапуск + контроль сети |
-| `avoid_night_sending` | `true` | Не слать ночью 22:00-08:00 |
-| `account_cooldown_seconds` | 600 | Пауза при ошибке 10 мин |
+| `daily_limit_per_account` | `15` | Не перегружаем один аккаунт |
+| `max_daily_messages_total` | `80` | Глобальный потолок |
+| `stealth_mode` | `true` | Случайный джиттер (`random_jitter_seconds: 45`) |
+| `avoid_night_sending` | `true` | Ночной режим 22:00–08:00 (`Europe/Belgrade`) |
+| `account_cooldown_seconds` | `900` | Пауза 15 мин при ошибке |
+| `max_consecutive_failures` | `3` | Порог деактивации в legacy-оркестраторе |
+| **Enhanced Watchdog** | Отдельный терминал | Авто-перезапуск + контроль сети + `HALT` |
 
 ---
 

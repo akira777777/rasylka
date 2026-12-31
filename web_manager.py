@@ -8,6 +8,7 @@ import threading
 import time
 from functools import wraps
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 load_dotenv(dotenv_path=Path(__file__).parent / ".env")
@@ -279,11 +280,20 @@ def _init_account_pool():
 _init_account_pool()
 
 
+def _is_loopback_origin(origin: str) -> bool:
+    try:
+        parsed = urlparse(origin)
+        return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+    except Exception:
+        return False
+
+
 def require_auth(f):
     """Защита API-эндпоинтов через WEB_ADMIN_TOKEN.
 
     Fail-closed при отсутствии токена для любых не-loopback клиентов
-    (включая запросы через reverse proxy с X-Forwarded-For / X-Real-IP).
+    (включая запросы через reverse proxy с X-Forwarded-For / X-Real-IP),
+    а также блокировка кросс-доменных мутаций (CSRF) по заголовку Origin.
     """
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -293,9 +303,13 @@ def require_auth(f):
             has_proxy_hdr = bool(
                 request.headers.get("X-Forwarded-For") or request.headers.get("X-Real-IP")
             )
-            if remote in ("127.0.0.1", "::1") and not has_proxy_hdr:
-                return f(*args, **kwargs)
-            return jsonify({"error": "Unauthorized: WEB_ADMIN_TOKEN is required"}), 401
+            if remote not in ("127.0.0.1", "::1") or has_proxy_hdr:
+                return jsonify({"error": "Unauthorized: WEB_ADMIN_TOKEN is required"}), 401
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                origin = (request.headers.get("Origin") or "").strip()
+                if origin and not _is_loopback_origin(origin):
+                    return jsonify({"error": "Forbidden: cross-origin request rejected"}), 403
+            return f(*args, **kwargs)
         provided = (
             request.headers.get("X-API-Key", "").strip()
             or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
@@ -1141,6 +1155,18 @@ def create_session():
     }), 200
 
 
+_MAX_LOGIN_VERIFY_ATTEMPTS = 5
+
+
+def _cleanup_partial_session_file(session_path: str) -> None:
+    try:
+        session_file = Path(session_path + ".session")
+        if session_file.exists():
+            session_file.unlink()
+    except OSError:
+        pass
+
+
 @app.route("/api/sessions/login/verify", methods=["POST"])
 @require_auth
 def verify_session_login():
@@ -1154,17 +1180,22 @@ def verify_session_login():
 
     with _pending_logins_lock:
         _cleanup_expired_pending_logins()
-        pending = _pending_logins.get(name)
-        if not pending:
+        entry = _pending_logins.get(name)
+        if not entry:
             return jsonify({"error": "Сеанс входа не найден или истёк. Запросите код заново."}), 404
-        pending = dict(pending)
-
-    if not code and not (pending.get("code_verified") and password):
-        return jsonify({"error": "Введите код подтверждения из Telegram."}), 400
+        if entry.get("in_progress"):
+            return jsonify({"error": "Проверка кода уже выполняется."}), 409
+        if not code and not (entry.get("code_verified") and password):
+            return jsonify({"error": "Введите код подтверждения из Telegram."}), 400
+        entry["in_progress"] = True
+        pending = dict(entry)
 
     try:
         api_id, api_hash = _get_telethon_creds()
     except ValueError as e:
+        with _pending_logins_lock:
+            if name in _pending_logins:
+                _pending_logins[name]["in_progress"] = False
         return jsonify({"error": str(e)}), 400
 
     async def _finish_login():
@@ -1202,15 +1233,37 @@ def verify_session_login():
     try:
         result = asyncio.run(_finish_login())
     except ValueError as e:
+        locked_out = False
+        with _pending_logins_lock:
+            cur = _pending_logins.get(name)
+            if cur is not None:
+                cur["in_progress"] = False
+                cur["attempts"] = int(cur.get("attempts", 0)) + 1
+                if cur["attempts"] >= _MAX_LOGIN_VERIFY_ATTEMPTS:
+                    _pending_logins.pop(name, None)
+                    locked_out = True
+        if locked_out:
+            _cleanup_partial_session_file(pending["session_path"])
+            return jsonify({"error": "Превышено число попыток. Запросите новый код."}), 429
         return jsonify({"error": str(e)}), 400
-    except Exception as e:
+    except Exception:
         logger.exception("Ошибка подтверждения входа для сессии %s", name)
-        return jsonify({"error": f"Ошибка авторизации: {e}"}), 500
+        with _pending_logins_lock:
+            cur = _pending_logins.get(name)
+            if cur is not None:
+                cur["in_progress"] = False
+                cur["attempts"] = int(cur.get("attempts", 0)) + 1
+                if cur["attempts"] >= _MAX_LOGIN_VERIFY_ATTEMPTS:
+                    _pending_logins.pop(name, None)
+                    _cleanup_partial_session_file(pending["session_path"])
+                    return jsonify({"error": "Превышено число попыток. Запросите новый код."}), 429
+        return jsonify({"error": "Ошибка авторизации. Проверьте данные и логи сервера."}), 500
 
     if result.get("needs_password"):
         with _pending_logins_lock:
             if name in _pending_logins:
                 _pending_logins[name]["code_verified"] = True
+                _pending_logins[name]["in_progress"] = False
         return jsonify({
             "ok": False,
             "needs_password": True,
@@ -1235,14 +1288,12 @@ def cancel_session_login():
     data = request.get_json(silent=True) or {}
     name = (data.get("name") or "").strip()
     with _pending_logins_lock:
+        entry = _pending_logins.get(name)
+        if entry and entry.get("in_progress"):
+            return jsonify({"error": "Нельзя отменить вход во время проверки кода."}), 409
         pending = _pending_logins.pop(name, None)
     if pending:
-        try:
-            session_file = Path(pending["session_path"] + ".session")
-            if session_file.exists():
-                session_file.unlink()
-        except OSError:
-            pass
+        _cleanup_partial_session_file(pending["session_path"])
     return jsonify({"message": "Вход отменён."}), 200
 
 

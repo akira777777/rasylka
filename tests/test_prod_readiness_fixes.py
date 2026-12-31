@@ -415,3 +415,101 @@ def test_run_queue_max_tasks_zero_does_not_claim(tmp_path):
     processed = asyncio.run(sender_module.run_queue(store, provider, live=True, max_tasks=0))
     assert processed == 0
     assert store.get_task(task.id).status == "queued"
+
+
+def test_web_csrf_rejects_cross_origin_mutation_without_token(monkeypatch):
+    import web_manager
+
+    monkeypatch.delenv("WEB_ADMIN_TOKEN", raising=False)
+    web_manager.app.config["TESTING"] = True
+    client = web_manager.app.test_client()
+
+    r_evil = client.post(
+        "/api/pipeline/halt",
+        json={"reason": "csrf"},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert r_evil.status_code == 403
+
+    r_local = client.get("/api/health", headers={"Origin": "https://evil.example"})
+    assert r_local.status_code == 200
+
+
+def test_web_login_verify_locks_out_after_five_failures(monkeypatch, tmp_path):
+    import web_manager
+
+    monkeypatch.delenv("WEB_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("TELETHON_API_ID", "12345")
+    monkeypatch.setenv("TELETHON_API_HASH", "abc")
+    web_manager.app.config["TESTING"] = True
+    client = web_manager.app.test_client()
+
+    sess_base = tmp_path / "partial_sess"
+    sess_file = tmp_path / "partial_sess.session"
+    sess_file.write_bytes(b"partial")
+
+    with web_manager._pending_logins_lock:
+        web_manager._pending_logins["partial_sess"] = {
+            "phone": "+381600000000",
+            "phone_code_hash": "hash",
+            "session_path": str(sess_base),
+            "created_at": time.time(),
+            "code_verified": False,
+        }
+
+    # Missing code triggers 400 before attempt; invalid client failure triggers attempt count
+    class _FailTG:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        async def connect(self):
+            pass
+
+        async def sign_in(self, **_kw):
+            from telethon.errors import PhoneCodeInvalidError
+            raise PhoneCodeInvalidError(request=None)
+
+        async def disconnect(self):
+            pass
+
+    monkeypatch.setattr("telethon.TelegramClient", _FailTG)
+
+    for i in range(4):
+        r = client.post("/api/sessions/login/verify", json={"name": "partial_sess", "code": "00000"})
+        assert r.status_code == 400, f"attempt {i + 1}: expected 400, got {r.status_code}"
+
+    r5 = client.post("/api/sessions/login/verify", json={"name": "partial_sess", "code": "00000"})
+    assert r5.status_code == 429
+    assert not sess_file.exists()
+
+
+def test_backup_state_creates_consistent_zip_without_locks(tmp_path, monkeypatch):
+    import sqlite3
+    import zipfile
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import backup_state
+
+    root = tmp_path / "proj"
+    (root / "data").mkdir(parents=True)
+    (root / "sessions").mkdir(parents=True)
+    (root / "config.json").write_text('{"chat_ids": [-1001]}', encoding="utf-8")
+    (root / "data" / "registry.json").write_text("[]", encoding="utf-8")
+    (root / "data" / "registry.lock").write_text("123", encoding="utf-8")
+
+    # Real tiny SQLite DB to exercise sqlite3.backup
+    sess = root / "sessions" / "w1.session"
+    with sqlite3.connect(str(sess)) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+        conn.execute("INSERT INTO t VALUES (42)")
+        conn.commit()
+
+    monkeypatch.setattr(backup_state, "ROOT", root)
+    archive = backup_state.create_backup(tmp_path / "backups", include_sessions=True, keep=5)
+    assert archive.is_file()
+    with zipfile.ZipFile(archive, "r") as zf:
+        names = set(zf.namelist())
+    assert "config.json" in names
+    assert "data/registry.json" in names
+    assert "sessions/w1.session" in names
+    assert "data/registry.lock" not in names
