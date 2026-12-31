@@ -389,7 +389,7 @@ def test_orchestrator_master_invite_handles_chat_and_numeric_id():
             _Acc("master", _MasterClient(), is_master=True),
             _Acc("worker", _WorkerClient(), is_master=False),
         ]
-        ok = asyncio.run(orch.master_invite_account_to_chat("worker", "-777"))
+        ok = asyncio.run(orch.master_invite_account_to_chat("-777", "worker"))
         assert ok is True
         assert captured["lookup"] == -777
         assert type(captured["req"]).__name__ == "AddChatUserRequest"
