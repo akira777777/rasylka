@@ -272,14 +272,39 @@ print('Session created: worker3.session')
             }
         }
 
+        function getAdminToken() {
+            try {
+                const params = new URLSearchParams(window.location.search);
+                const fromQuery = params.get('token');
+                if (fromQuery) {
+                    localStorage.setItem('webAdminToken', fromQuery);
+                    params.delete('token');
+                    const qs = params.toString();
+                    const next = window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash;
+                    history.replaceState(null, '', next);
+                }
+            } catch (_) { /* ignore storage/URL errors */ }
+            return (
+                localStorage.getItem('webAdminToken')
+                || sessionStorage.getItem('webAdminToken')
+                || ''
+            ).trim();
+        }
+
         async function callApi(endpoint, method = 'GET', body = null) {
+            const headers = {'Content-Type': 'application/json'};
+            const token = getAdminToken();
+            if (token) headers['X-API-Key'] = token;
             const response = await fetch(`/api/${endpoint}`, {
                 method: method,
-                headers: {'Content-Type': 'application/json'},
+                headers,
                 body: body ? JSON.stringify(body) : null
             });
             const data = await response.json().catch(() => null);
             if (!response.ok) {
+                if (response.status === 401) {
+                    throw new Error('Нужен WEB_ADMIN_TOKEN (сохраните ?token=... или localStorage.webAdminToken)');
+                }
                 throw new Error(data?.error || `Ошибка запроса (HTTP ${response.status}).`);
             }
             if (data === null) throw new Error('Сервер вернул некорректный ответ.');
@@ -780,6 +805,7 @@ print('Session created: worker3.session')
 
         // --- Init ---
         window.onload = () => {
+            getAdminToken(); // hydrate ?token= once into localStorage and strip query
             checkStatus();
             loadConfigData();
             loadPipeline();

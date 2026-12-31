@@ -15,6 +15,7 @@ def dashboard(monkeypatch, tmp_path):
         discover_sessions=lambda **kwargs: None,
         get_master_account=lambda: None,
         accounts=[],
+        get_stats=lambda: [],
     )
     monkeypatch.setitem(sys.modules, "account_manager", SimpleNamespace(account_pool=pool))
     monkeypatch.setitem(sys.modules, "orchestrator", SimpleNamespace(orchestrator=None))
@@ -30,6 +31,14 @@ def dashboard(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     return module.app.test_client(), path, original
+
+
+def test_status_requires_token_when_configured(dashboard, monkeypatch):
+    client, _, _ = dashboard
+    monkeypatch.setenv("WEB_ADMIN_TOKEN", "secret-test-token")
+    assert client.get("/api/status").status_code == 401
+    ok = client.get("/api/status", headers={"X-API-Key": "secret-test-token"})
+    assert ok.status_code == 200
 
 
 def test_save_merges_form_fields(dashboard):
