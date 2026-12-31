@@ -35,6 +35,45 @@ _broadcast_loop = None
 _broadcast_stop_event = None
 
 
+def _sessions_dir() -> Path:
+    """Каталог .session файлов: config sessions_dir, иначе sessions/, иначе cwd (как discover_sessions)."""
+    config = load_config()
+    search_dir = Path(config.get("sessions_dir", "sessions"))
+    if not search_dir.is_dir():
+        search_dir = Path("sessions")
+    if not search_dir.is_dir():
+        search_dir = Path(".")
+    return search_dir.resolve()
+
+
+def _resolve_session_file(filename: str) -> Path:
+    """
+    Resolve a session filename under _sessions_dir().
+    Accepts `name.session` or stem; rejects empty, wrong extension, path escape.
+    """
+    name = (filename or "").strip()
+    if not name:
+        raise ValueError("Не указано имя файла сессии")
+    # Reject path components / escapes before joining under sessions dir
+    if name != Path(name).name or "/" in name or "\\" in name:
+        raise ValueError("Недопустимый путь к файлу сессии")
+    path_name = Path(name)
+    if path_name.suffix == ".session":
+        final_name = path_name.name
+    elif path_name.suffix == "":
+        final_name = f"{path_name.name}.session"
+    else:
+        raise ValueError("Файл должен иметь расширение .session")
+    if final_name in (".session",) or not final_name.endswith(".session"):
+        raise ValueError("Недопустимое имя файла сессии")
+
+    base = _sessions_dir()
+    candidate = (base / final_name).resolve()
+    if candidate.parent != base:
+        raise ValueError("Недопустимый путь к файлу сессии")
+    return candidate
+
+
 def _init_account_pool():
     """Загружает .session файлы в пул аккаунтов при старте веб-приложения."""
     try:
@@ -602,9 +641,7 @@ def master_stats():
 def list_sessions():
     """Список .session файлов в sessions/ (вне Git) с меткой, добавлены ли в пул."""
     try:
-        sessions_dir = Path(load_config().get("sessions_dir", "sessions"))
-        if not sessions_dir.is_dir():
-            sessions_dir = Path(".")
+        sessions_dir = _sessions_dir()
         session_files = [sf for sf in sessions_dir.glob("*.session")]
         pool_sessions = {acc.session_name for acc in account_pool.accounts}
         sessions = []
@@ -628,14 +665,14 @@ def add_session_to_pool():
     """Добавляет существующий .session файл в пул аккаунтов."""
     data = request.get_json(silent=True) or {}
     filename = data.get("filename", "").strip()
-    if not filename:
-        return jsonify({"error": "Не указано имя файла сессии"}), 400
-    if not filename.endswith(".session"):
-        return jsonify({"error": "Файл должен иметь расширение .session"}), 400
-    if not os.path.exists(filename):
-        return jsonify({"error": f"Файл {filename} не найден"}), 404
+    try:
+        resolved = _resolve_session_file(filename)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if not resolved.exists():
+        return jsonify({"error": f"Файл {resolved.name} не найден"}), 404
 
-    session_name = Path(filename).stem
+    session_name = resolved.stem
     config = load_config()
     daily_limit = int(config.get("anti_ban", {}).get("daily_limit_per_account", 30))
     master_session = config.get("master_session", "tg_session")
@@ -648,7 +685,7 @@ def add_session_to_pool():
 
     account_pool.add_account(
         session_name=session_name,
-        session_file=filename,
+        session_file=str(resolved),
         name=session_name,
         daily_limit=daily_limit,
         is_master=is_master,
@@ -662,20 +699,20 @@ def delete_session():
     """Удаляет .session файл (только если не в пуле)."""
     data = request.get_json(silent=True) or {}
     filename = data.get("filename", "").strip()
-    if not filename:
-        return jsonify({"error": "Не указано имя файла сессии"}), 400
-    if not filename.endswith(".session"):
-        return jsonify({"error": "Файл должен иметь расширение .session"}), 400
+    try:
+        resolved = _resolve_session_file(filename)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
-    session_name = Path(filename).stem
+    session_name = resolved.stem
     # Проверяем, не в пуле ли
     for acc in account_pool.accounts:
         if acc.session_name == session_name:
             return jsonify({"error": f"Сначала удалите сессию {session_name} из пула (POST /api/accounts/reset с session_name)"}), 400
 
     try:
-        os.remove(filename)
-        return jsonify({"message": f"Файл сессии {filename} удалён"}), 200
+        resolved.unlink()
+        return jsonify({"message": f"Файл сессии {resolved.name} удалён"}), 200
     except FileNotFoundError:
         return jsonify({"error": "Файл не найден"}), 404
     except Exception as e:
@@ -697,23 +734,29 @@ def create_session():
     if not name.replace("-", "").replace("_", "").isalnum():
         return jsonify({"error": "Имя сессии: только буквы, цифры, _ и -"}), 400
 
-    filename = f"{name}.session"
-    if os.path.exists(filename):
-        return jsonify({"error": f"Файл {filename} уже существует"}), 400
+    try:
+        resolved = _resolve_session_file(name)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if resolved.exists():
+        return jsonify({"error": f"Файл {resolved.name} уже существует"}), 400
 
     api_id = os.getenv("TELETHON_API_ID") or os.getenv("API_ID")
     api_hash = os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH")
     if not api_id or not api_hash:
         return jsonify({"error": "TELETHON_API_ID / TELETHON_API_HASH не заданы в окружении"}), 400
 
+    # Telethon session path is without .session suffix
+    session_path = str(resolved.with_suffix(""))
+
     # Запускаем создание сессии в фоне (неблокирующе)
     def _create():
         try:
             from telethon import TelegramClient
             import asyncio
-            client = TelegramClient(name, int(api_id), api_hash)
+            client = TelegramClient(session_path, int(api_id), api_hash)
             asyncio.run(client.start())
-            logger.info(f"Создана новая сессия: {filename}")
+            logger.info(f"Создана новая сессия: {resolved.name}")
         except Exception as e:
             logger.exception(f"Ошибка создания сессии {name}: {e}")
 
