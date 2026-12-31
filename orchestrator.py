@@ -32,6 +32,20 @@ from config_loader import DEFAULT_TIMEZONE, get_current_hour, load_config, save_
 logger = logging.getLogger("orchestrator")
 
 
+class _WorkerHandle:
+    """Прокси-обёртка над клиентом воркера, чтобы disconnect() закрывал именно TelegramAccount."""
+
+    def __init__(self, account, client):
+        self._account = account
+        self._client = client
+
+    async def disconnect(self):
+        await self._account.disconnect()
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+
 class AccountOrchestrator:
     """
     Оркестр аккаунтов: назначает каждому чату "ведущий" аккаунт,
@@ -253,7 +267,10 @@ class AccountOrchestrator:
 
         async def _worker_factory(session_name: str):
             acc = self._find_account_by_session(session_name)
-            return await acc.connect() if acc is not None else None
+            if acc is None:
+                return None
+            cli = await acc.connect()
+            return _WorkerHandle(acc, cli)
 
         rec = await safe_join_worker(
             master_client,
@@ -288,7 +305,10 @@ class AccountOrchestrator:
 
         async def _worker_factory(session_name: str):
             acc = self._find_account_by_session(session_name)
-            return await acc.connect() if acc is not None else None
+            if acc is None:
+                return None
+            cli = await acc.connect()
+            return _WorkerHandle(acc, cli)
 
         summary = await safe_join_batch(
             master_client,
@@ -299,6 +319,7 @@ class AccountOrchestrator:
             invite_links=links,
             anti_ban=anti_ban,
             allow_restricted=allow_restricted,
+            sleep_fn=asyncio.sleep,
         )
         return {
             r["account_session"]: (r["status"] == "member")

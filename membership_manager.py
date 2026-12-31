@@ -218,10 +218,25 @@ def _save_membership(
     return rec
 
 
+def _explicit_hook(obj, attr: str):
+    """Возвращает пользовательский хук (для фейковых клиентов в тестах), игнорируя авто-атрибуты AsyncMock."""
+    if obj is None:
+        return None
+    d = getattr(obj, "__dict__", None)
+    if isinstance(d, dict) and attr in d:
+        val = d[attr]
+        return val if callable(val) else None
+    for cls in type(obj).__mro__:
+        if attr in cls.__dict__:
+            val = getattr(obj, attr, None)
+            return val if callable(val) else None
+    return None
+
+
 async def _is_participant(client, entity) -> bool:
     """Проверяет участие текущего клиента в чате."""
-    check_fn = getattr(client, "is_participant", None)
-    if callable(check_fn):
+    check_fn = _explicit_hook(client, "is_participant")
+    if check_fn is not None:
         return bool(await check_fn(entity))
     if not _HAS_TELETHON or GetParticipantRequest is None:
         return False
@@ -289,8 +304,8 @@ async def check_membership(
 
 
 async def _export_invite_link(master_client, entity) -> Optional[str]:
-    export_fn = getattr(master_client, "export_invite_link", None)
-    if callable(export_fn):
+    export_fn = _explicit_hook(master_client, "export_invite_link")
+    if export_fn is not None:
         return await export_fn(entity)
     if _HAS_TELETHON and ExportChatInviteRequest is not None:
         res = await master_client(ExportChatInviteRequest(peer=entity))
@@ -299,8 +314,8 @@ async def _export_invite_link(master_client, entity) -> Optional[str]:
 
 
 async def _import_invite(worker_client, inv_hash: str):
-    import_fn = getattr(worker_client, "import_chat_invite", None)
-    if callable(import_fn):
+    import_fn = _explicit_hook(worker_client, "import_chat_invite")
+    if import_fn is not None:
         return await import_fn(inv_hash)
     if _HAS_TELETHON and ImportChatInviteRequest is not None:
         return await worker_client(ImportChatInviteRequest(hash=inv_hash))
@@ -308,8 +323,8 @@ async def _import_invite(worker_client, inv_hash: str):
 
 
 async def _invite_with_master(master_client, entity, target_input_user):
-    invite_fn = getattr(master_client, "invite_user", None)
-    if callable(invite_fn):
+    invite_fn = _explicit_hook(master_client, "invite_user")
+    if invite_fn is not None:
         return await invite_fn(entity, target_input_user)
     if not _HAS_TELETHON:
         raise RuntimeError("Telethon недоступен для приглашения мастером")

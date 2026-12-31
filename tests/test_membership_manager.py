@@ -268,7 +268,7 @@ def test_dashboard_summary_endpoint_empty_store(tmp_path, monkeypatch):
         orig_init(self, data_dir=str(tmp_path), halt_file=str(tmp_path / "HALT"))
 
     monkeypatch.setattr(store_mod.PipelineStore, "__init__", _patched_init)
-    monkeypatch.setattr(web_manager, "_auth_token", lambda: "")
+    monkeypatch.delenv("WEB_ADMIN_TOKEN", raising=False)
 
     client = web_manager.app.test_client()
     resp = client.get("/api/dashboard/summary")
