@@ -103,7 +103,7 @@ python main.py
 **Веб-дашборд (опционально):**
 ```bash
 python web_manager.py
-# Откройте http://localhost:8080
+# Откройте http://localhost:8081
 ```
 
 ### 7. Запустите тесты

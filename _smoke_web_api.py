@@ -1,8 +1,9 @@
-"""Смоук веб-API: проверяет ключевые эндпоинты работающего сервера на :8080."""
+"""Смоук веб-API: проверяет ключевые эндпоинты работающего сервера на :8081."""
 import json
+import os
 import urllib.request
 
-BASE = "http://127.0.0.1:8080"
+BASE = os.getenv("WEB_SMOKE_BASE", "http://127.0.0.1:8081")
 
 
 def get(path):

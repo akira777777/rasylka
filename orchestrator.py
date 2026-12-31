@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from pathlib import Path
 from typing import Optional
@@ -155,6 +156,15 @@ class AccountOrchestrator:
         if isinstance(chat_identifier, int):
             return str(chat_identifier)
         s = str(chat_identifier).strip()
+        # Несколько @username / ID в одном поле — частая ошибка вставки из списка
+        parts = [p for p in re.split(r"[\s,;]+", s) if p]
+        if len(parts) > 1:
+            raise ValueError(
+                "Укажите один chat_id или @username за раз "
+                f"(получено {len(parts)} значений). Пример: @kuce_beograd"
+            )
+        if parts:
+            s = parts[0]
         # t.me ссылки и invite links — Telethon сам разберёт
         return s
 
@@ -221,25 +231,34 @@ class AccountOrchestrator:
             logger.error("Целевой аккаунт %s не найден", target_session)
             return False
 
-        master_client = await self._get_client(master)
-        norm = self._normalize_chat_identifier(chat_identifier)
         try:
-            # Получаем InputUser целевого аккаунта через его собственную авторизованную сессию.
-            # session_name не является username/telephone в Telegram, поэтому передавать его
-            # напрямую в MTProto-запрос нельзя — нужен InputUser.
-            target_input_user = None
+            norm = self._normalize_chat_identifier(chat_identifier)
+        except ValueError as e:
+            logger.warning("%s", e)
+            return False
+
+        master_client = await self._get_client(master)
+        target_input_user = None
+        try:
+            # session_name ≠ Telegram username: берём User через сессию воркера, затем сразу
+            # отключаем воркера, чтобы не держать SQLite .session открытым (database is locked).
+            target_client = await target.connect()
             try:
-                target_client = await target.connect()
                 target_me = await target_client.get_me()
+                if target_me is None:
+                    logger.warning("Воркер %s не авторизован — пропускаем приглашение", target_session)
+                    return False
                 target_input_user = await master_client.get_input_entity(target_me)
-            except Exception:
-                # Не удалось подключить целевой аккаунт (нет клиента/ключей API).
-                # Используем session_name — работает только в тестах; в реальном MTProto
-                # потребуется валидный InputUser, иначе запрос упадёт с ошибкой.
-                target_input_user = target.session_name
+            finally:
+                try:
+                    await target.disconnect()
+                except Exception:
+                    logger.exception("Не удалось отключить воркер %s после get_me", target_session)
+
+            if target_input_user is None:
+                return False
 
             entity = await master_client.get_entity(norm)
-            from telethon.tl.types import InputPeerChannel, InputPeerChat
             # Для супергрупп и каналов — InviteToChannelRequest
             if isinstance(entity, InputPeerChannel):
                 await master_client(InviteToChannelRequest(
@@ -267,6 +286,9 @@ class AccountOrchestrator:
         except UserNotMutualContactError:
             logger.warning("Мастер не может добавить %s в чат %s: не взаимный контакт", target_session, norm)
             return False
+        except UserAlreadyParticipantError:
+            logger.info("Аккаунт %s уже в чате %s", target_session, norm)
+            return True
         except Exception as e:
             logger.warning("Ошибка добавления мастера %s в чат %s: %s", target_session, norm, e)
             return False

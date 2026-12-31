@@ -597,8 +597,14 @@ def master_invite_workers():
     chat_id может быть числовым ID, username (@username), t.me ссылкой или invite ссылкой."""
     data = request.get_json(silent=True) or {}
     chat_identifier = data.get("chat_id")
-    if chat_identifier is None:
+    if chat_identifier is None or str(chat_identifier).strip() == "":
         return jsonify({"error": "Не указан chat_id"}), 400
+
+    try:
+        # Ранняя проверка: один ID/@username (не список через пробел/таб)
+        orchestrator._normalize_chat_identifier(chat_identifier)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
     try:
         results = _run_master_action(orchestrator.master_invite_all_workers_to_chat, chat_identifier)
@@ -1002,7 +1008,7 @@ def pipeline_permission_revoke(permission_id):
 
 if __name__ == "__main__":
     host = os.getenv("WEB_HOST", "127.0.0.1")
-    port = int(os.getenv("WEB_PORT", "8080"))
+    port = int(os.getenv("WEB_PORT", "8081"))
     debug = os.getenv("WEB_DEBUG", "").strip() == "1"
     print(f"Starting Web Manager on http://{host}:{port} ...")
     app.run(host=host, port=port, debug=debug)

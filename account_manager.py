@@ -74,6 +74,7 @@ class TelegramAccount:
         return chat_id in self.banned_in_chats
 
     async def connect(self):
+        """Подключает Telethon-клиент. Возвращает client (для await acc.connect())."""
         loop = asyncio.get_running_loop()
         if self._client_loop is not None and self._client_loop is not loop:
             if not self._client_loop.is_closed():
@@ -82,7 +83,15 @@ class TelegramAccount:
             self._connected = False
             self._client_loop = None
         if self._connected and self.client:
-            return
+            return self.client
+        # Не открывать второй SQLite-хендл на тот же .session файл
+        if self.client is not None:
+            try:
+                await self.client.disconnect()
+            except Exception:
+                pass
+            self.client = None
+            self._connected = False
         api_id = _get_telethon_api_id()
         api_hash = _get_telethon_api_hash()
         if not api_id or not api_hash:
@@ -105,6 +114,7 @@ class TelegramAccount:
             raise
         self._connected = True
         logger.info("Аккаунт %s подключён (master=%s)", self.name, self.is_master)
+        return self.client
 
     async def join_chat(self, chat_identifier) -> bool:
         """Вступить в чат/группу/канал по username, ссылке или числовому ID."""

@@ -95,9 +95,23 @@ def test_master_invite_all_workers_to_chat_mocked(master_setup):
     pool, orch = master_setup
     master = pool.get_master_account()
     client = AsyncMock(return_value=True)
+    worker_user_1 = object()
+    worker_user_2 = object()
+    input_user_1 = object()
+    input_user_2 = object()
     client.get_entity = AsyncMock(return_value=InputPeerChannel(1001, 0))
+    client.get_input_entity = AsyncMock(side_effect=[input_user_1, input_user_2])
     master.client = client
     master._connected = True
+
+    worker1 = next(a for a in pool.accounts if a.session_name == "worker1")
+    worker2 = next(a for a in pool.accounts if a.session_name == "worker2")
+    for worker, me in ((worker1, worker_user_1), (worker2, worker_user_2)):
+        wclient = AsyncMock()
+        wclient.get_me = AsyncMock(return_value=me)
+        wclient.disconnect = AsyncMock()
+        worker.connect = AsyncMock(return_value=wclient)
+        worker.disconnect = AsyncMock()
 
     with patch("orchestrator.asyncio.sleep", new_callable=AsyncMock):
         results = asyncio.run(orch.master_invite_all_workers_to_chat(-1001))
@@ -105,7 +119,15 @@ def test_master_invite_all_workers_to_chat_mocked(master_setup):
     assert results == {"worker1": True, "worker2": True}
     requests = [call.args[0] for call in client.await_args_list]
     assert all(isinstance(request, InviteToChannelRequest) for request in requests)
-    assert [request.users for request in requests] == [["worker1"], ["worker2"]]
+    assert [request.users for request in requests] == [[input_user_1], [input_user_2]]
+    assert worker1.disconnect.await_count == 1
+    assert worker2.disconnect.await_count == 1
+
+
+def test_normalize_rejects_multiple_chat_identifiers(master_setup):
+    _, orch = master_setup
+    with pytest.raises(ValueError, match="один"):
+        orch._normalize_chat_identifier("@kuce_beograd @dogsns @novisad_ru")
 
 
 def test_master_stats_structure(master_setup):
