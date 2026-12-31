@@ -142,3 +142,11 @@ def test_master_join_checks_auth_and_disconnects_on_the_request_loop(dashboard, 
     assert join_chats.await_count == (2 if authorized else 0)
     assert connected_loops == disconnected_loops
     assert len(set(connected_loops)) == 2
+
+
+def test_broadcast_start_forbidden_without_live(dashboard, monkeypatch):
+    client, path, original = dashboard
+    path.write_text(json.dumps(dict(original, chat_ids=[-1001])), encoding="utf-8")
+    monkeypatch.delenv("BROADCAST_LIVE", raising=False)
+    r = client.post("/api/broadcast/start", json={"message": "x"})
+    assert r.status_code == 403

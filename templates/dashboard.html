@@ -53,7 +53,11 @@
                 </div>
             </div>
             <div class="actions">
-                <button id="btnStart" class="btn btn-success hidden" onclick="startBroadcast()"><span class="spinner hidden"></span>Запустить рассылку</button>
+                <p id="broadcastLiveHint" class="form-status" role="note">
+                    Реальная рассылка из панели недоступна (dry-run). Отправка только через
+                    <code>cli.py</code> / <code>main.py</code> с <code>BROADCAST_LIVE=1</code>
+                    и явной командой оператора.
+                </p>
                 <button id="btnStop" class="btn btn-danger hidden" onclick="stopBroadcast()"><span class="spinner hidden"></span>Остановить</button>
                 <button class="btn btn-secondary" onclick="checkStatus()">Обновить статус</button>
             </div>
@@ -367,13 +371,10 @@ print('Session created: worker3.session')
                 document.getElementById('totalAccountsCount').textContent = status.accountsCount || 0;
                 document.getElementById('masterAccountDisplay').textContent = status.masterAccount || 'не найден';
 
-                const btnStart = document.getElementById('btnStart');
                 const btnStop = document.getElementById('btnStop');
                 if (isRunning) {
-                    btnStart.classList.add('hidden');
                     btnStop.classList.remove('hidden');
                 } else {
-                    btnStart.classList.remove('hidden');
                     btnStop.classList.add('hidden');
                 }
             } catch (error) {
@@ -487,29 +488,8 @@ print('Session created: worker3.session')
         });
 
         // --- Broadcast ---
-        async function startBroadcast() {
-            const message = document.getElementById('mainMessage').value;
-            if (!message) { showAlert('danger', 'Введите текст сообщения для рассылки.'); return; }
-            const btn = document.getElementById('btnStart');
-            setButtonLoading(btn, true);
-            try {
-                const result = await callApi('broadcast/start', 'POST', {
-                    message: message,
-                    media_path: './content/',
-                    media_filename: document.getElementById('mediaFilename').value || null,
-                    interval_hours: parseFloat(document.getElementById('intervalHours').value) || 3,
-                    stealth_mode: document.getElementById('stealthMode').checked,
-                    pause_between_messages: parseFloat(document.getElementById('pauseBetween').value) || 1,
-                });
-                showAlert('success', result.message);
-                checkStatus();
-            } catch (error) {
-                console.error('Ошибка запуска:', error);
-                showAlert('danger', error.message);
-            } finally {
-                setButtonLoading(btn, false);
-            }
-        }
+        // Live start is intentionally not offered from the UI (dry-run lock).
+        // Real send: cli.py / main.py with BROADCAST_LIVE=1 and explicit operator command.
 
         async function stopBroadcast() {
             const btn = document.getElementById('btnStop');
