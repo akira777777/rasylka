@@ -158,11 +158,12 @@ def pre_send_check(store: PipelineStore, task: Task, anti_ban: Optional[dict] = 
             return GuardResult(False, "ночной режим (avoid_night_sending)", "paused")
         acc_limit = int(anti_ban.get("daily_limit_per_account", 0) or 0)
         if acc_limit > 0:
+            eff_limit = effective_account_daily_limit(account, base_limit=acc_limit)
             acc_sent = store.sent_today_by_account(task.account_session)
-            if acc_sent >= acc_limit:
+            if acc_sent >= eff_limit:
                 return GuardResult(
                     False,
-                    f"дневной лимит аккаунта {task.account_session} исчерпан: {acc_sent}/{acc_limit}",
+                    f"дневной лимит аккаунта {task.account_session} исчерпан: {acc_sent}/{eff_limit}",
                     "paused",
                 )
         total_limit = int(anti_ban.get("max_daily_messages_total", 0) or 0)

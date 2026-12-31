@@ -315,8 +315,8 @@ class AccountPool:
 
         for acc in self.accounts:
             rec = store.get_account(acc.session_name)
+            prof = get_device_profile(acc.session_name, rec)
             if rec is None:
-                prof = get_device_profile(acc.session_name)
                 rec = AccountRecord(
                     session_name=acc.session_name,
                     device_model=prof["device_model"],
@@ -328,10 +328,31 @@ class AccountPool:
                 )
                 store.upsert_account(rec)
             else:
+                changed = False
+                if not rec.device_model:
+                    rec.device_model = prof["device_model"]
+                    changed = True
+                if not rec.system_version:
+                    rec.system_version = prof["system_version"]
+                    changed = True
+                if not rec.app_version:
+                    rec.app_version = prof["app_version"]
+                    changed = True
+                if not rec.lang_code:
+                    rec.lang_code = prof["lang_code"]
+                    changed = True
+                if not rec.system_lang_code:
+                    rec.system_lang_code = prof["system_lang_code"]
+                    changed = True
+                if rec.warmup_started_at is None:
+                    rec.warmup_started_at = time.time()
+                    changed = True
+                if changed:
+                    store.upsert_account(rec)
                 if rec.proxy:
                     acc.proxy = rec.proxy
-                acc.device_profile = get_device_profile(acc.session_name, rec)
-                acc.daily_limit = effective_account_daily_limit(rec, acc.daily_limit)
+            acc.device_profile = prof
+            acc.daily_limit = effective_account_daily_limit(rec, acc.daily_limit)
 
     def get_available_account(self, exclude_chat_id: Optional[int] = None) -> Optional[TelegramAccount]:
         candidates = [
