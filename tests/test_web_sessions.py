@@ -61,6 +61,16 @@ def test_list_sessions_uses_sessions_dir(dashboard_sessions):
     assert "workerA.session" in names
 
 
+def test_list_sessions_ignores_root_stub_when_sessions_dir_exists(dashboard_sessions, tmp_path):
+    client, sessions_dir, _ = dashboard_sessions
+    (tmp_path / "root.session").write_bytes(b"root")
+    (sessions_dir / "worker.session").write_bytes(b"worker")
+    data = client.get("/api/sessions/list").get_json()
+    names = [s["filename"] for s in data["sessions"]]
+    assert "worker.session" in names
+    assert "root.session" not in names
+
+
 def test_add_session_finds_file_in_sessions_dir(dashboard_sessions):
     client, sessions_dir, pool = dashboard_sessions
     (sessions_dir / "workerB.session").write_bytes(b"x" * 100)
