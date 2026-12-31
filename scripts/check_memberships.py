@@ -1,6 +1,6 @@
 """Проверка: (1) живы ли ключи сессий на сервере, (2) состоит ли аккаунт в чатах config.json.
 
-Запуск: python _check_memberships.py [session...]
+Запуск: python scripts/check_memberships.py [session...]
 Без аргументов — все сессии из sessions/ (кроме damaged/).
 """
 import asyncio
@@ -9,9 +9,11 @@ import os
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(dotenv_path=ROOT / ".env")
 except ImportError:
     pass
 
@@ -20,12 +22,12 @@ from telethon.errors import (
     UnauthorizedError, UserNotParticipantError, FloodWaitError, RPCError,
 )
 
-CHAT_IDS = json.load(open("config.json", encoding="utf-8")).get("chat_ids", [])
+CHAT_IDS = json.load(open(ROOT / "config.json", encoding="utf-8")).get("chat_ids", [])
 CHAT_IDS = [c for c in CHAT_IDS if c < 0]  # только группы/каналы (-100...)
 
 
 async def probe_and_check(name: str, deep: bool):
-    client = TelegramClient(str(Path("sessions") / name), API_ID, API_HASH)
+    client = TelegramClient(str(ROOT / "sessions" / name), API_ID, API_HASH)
     try:
         await client.connect()
         if not await client.is_user_authorized():
@@ -79,7 +81,7 @@ async def main():
     if not API_ID or not API_HASH:
         print("API_ID/API_HASH не заданы")
         return
-    names = sys.argv[1:] or [sf.stem for sf in sorted(Path("sessions").glob("*.session"))]
+    names = sys.argv[1:] or [sf.stem for sf in sorted((ROOT / "sessions").glob("*.session"))]
     for name in names:
         deep = name in ("owner_session",) or (len(names) == 1)
         await probe_and_check(name, deep)

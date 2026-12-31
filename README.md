@@ -1,6 +1,3 @@
-
-ц
-
 # 🤖 Telegram Auto-Broadcast Bot (Telethon Multi-Account)
 
 ## 🧭 Конвейер публикаций (новый оркестратор)
@@ -50,39 +47,59 @@ python -m pytest tests/                                   # включая 10 т
 ```
 РАССЫЛКА/
 ├── main.py                    # Основной цикл рассылки (while True + интервал)
+├── cli.py                     # Операторский CLI конвейера публикаций
+├── run_web.py                 # Точка входа веб-дашборда
+├── web_manager.py             # Веб-дашборд на Flask (http://localhost:8081)
+├── watchdog_enhanced.py       # Enhanced Watchdog (авто-перезапуск, контроль сети)
 ├── config_loader.py           # Загрузка/сохранение config.json + логирование
 ├── account_manager.py         # Пул Telethon аккаунтов (.session файлы)
 ├── orchestrator.py            # Оркестратор: распределение чатов, лимиты, ротация
-├── watchdog_enhanced.py       # Enhanced Watchdog (авто-перезапуск, контроль сети)
-├── web_manager.py             # Веб-дашборд на Flask (http://localhost:8081)
+├── domain.py                  # Доменные модели конвейера
+├── store.py                   # Персистентное хранилище data/ с локами
+├── guards.py                  # Проверки перед отправкой + HALT
+├── sender.py                  # Идемпотентная отправка, FloodWait/Slowmode
+├── pipeline.py                # Утверждение кампаний и сборка очереди
 ├── serbian_discovery.py       # Поиск сербских чатов через Telethon
 ├── resolver_agent.py          # Резолвинг юзернеймов в chat_id через Telethon
-├── config.json                # Конфигурация (заполняется пользователем)
-├── .env.example               # Шаблон переменных окружения (скопировать в .env)
-├── .gitignore                 # Исключает секреты, логи, __pycache__, .session
-├── content/                   # Папка для медиафайлов
-│   └── sample_image.jpg
+├── scripts/                   # Утилиты и smoke-проверки
+│   ├── test_config.py         # Проверка конфигурации перед запуском
+│   ├── login.py               # Интерактивная авторизация новой сессии
+│   ├── check_sessions.py      # Проверка авторизации сессий
+│   ├── check_memberships.py   # Проверка ключей и членства в чатах
+│   ├── list_dialogs.py        # Список диалогов сессии
+│   ├── import_operator_links.py # Импорт ссылок оператора в кандидаты
+│   ├── smoke_403.py           # Smoke-проверка защиты /api/broadcast/start
+│   └── smoke_web_api.py       # Smoke-проверка эндпоинтов веб-API
+├── docs/                      # Документация и отчёты
+│   ├── QUICK_START.md         # Быстрый старт
+│   ├── ANTI_BAN_GUIDE.md      # Подробная защита от банов
+│   └── telegram-permissions-report.md # Отчёт по правам и площадкам
+├── templates/                 # HTML-шаблоны веб-дашборда
+├── static/                    # CSS/JS ассеты веб-дашборда
+├── content/                   # Медиафайлы и материалы кампаний
 ├── tests/                     # Покрытие тестами (pytest)
-│   ├── test_config_loader.py
-│   └── test_master.py
-├── test_config.py             # Быстрая проверка перед запуском
-├── QUICK_START.md             # Быстрый старт
-├── ANTI_BAN_GUIDE.md          # Подробная защита от банов
+├── data/                      # Хранилище конвейера (вне Git)
+├── sessions/                  # Telethon .session файлы (вне Git)
+├── config.json                # Конфигурация (вне Git)
+├── .env.example               # Шаблон переменных окружения
+├── .gitignore                 # Исключения Git
+├── pytest.ini                 # Настройки pytest
 ├── requirements.txt           # Зависимости
 └── README.md                  # Этот файл
 ```
 
 ## ⚡ Быстрый старт
 
-См. [QUICK_START.md](./QUICK_START.md).
+См. [docs/QUICK_START.md](./docs/QUICK_START.md).
 
 Кратко:
 1. Скопируйте `.env.example` → `.env` и укажите `TELETHON_API_ID` и `TELETHON_API_HASH` (с https://my.telegram.org)
-2. Создайте .session файлы: `python -c "from telethon import TelegramClient; import os; c=TelegramClient('tg_session', int(os.getenv('TELETHON_API_ID')), os.getenv('TELETHON_API_HASH')); import asyncio; asyncio.run(c.start())"` (повторите для каждого аккаунта)
+2. Создайте .session файлы через `python scripts/login.py <session_name> <phone>` (повторите для каждого аккаунта)
 3. Заполните `chat_ids` в `config.json` реальными ID групп
-4. Запустите `python test_config.py` для проверки
+4. Запустите `python scripts/test_config.py` для проверки
 5. Запустите `python main.py` (или с `watchdog_enhanced.py` в отдельном терминале)
-6. Тесты: `python -m pytest tests/`
+6. Веб-дашборд: `python run_web.py` (http://localhost:8081)
+7. Тесты: `python -m pytest tests/`
 
 ## 🛡️ Ключевые особенности защиты от банов
 
@@ -114,5 +131,6 @@ python -m pytest tests/
 
 | Файл | Для чего |
 |------|----------|
-| [QUICK_START.md](QUICK_START.md) | Быстрый старт + настройка |
-| [ANTI_BAN_GUIDE.md](ANTI_BAN_GUIDE.md) | Защита от банов (обязательно к прочтению) |
+| [docs/QUICK_START.md](docs/QUICK_START.md) | Быстрый старт + настройка |
+| [docs/ANTI_BAN_GUIDE.md](docs/ANTI_BAN_GUIDE.md) | Защита от банов (обязательно к прочтению) |
+| [docs/telegram-permissions-report.md](docs/telegram-permissions-report.md) | Отчёт по правам и площадкам |

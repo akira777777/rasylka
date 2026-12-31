@@ -3,16 +3,19 @@
 Резолвит юзернеймы через owner_session и сохраняет КАНДИДАТОВ с источником,
 гео, темой и известными правилами публикаций из PDF. В очередь ничего не ставит.
 
-Запуск: python _import_operator_links.py
+Запуск: python scripts/import_operator_links.py
 """
 import asyncio
 import os
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(dotenv_path=ROOT / ".env")
 except ImportError:
     pass
 
@@ -57,7 +60,7 @@ LINKS = [
 async def main():
     api_id = int(os.getenv("TELETHON_API_ID") or os.getenv("API_ID") or "0")
     api_hash = os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH") or ""
-    client = TelegramClient(str(Path("sessions") / "owner_session"), api_id, api_hash)
+    client = TelegramClient(str(ROOT / "sessions" / "owner_session"), api_id, api_hash)
     await client.connect()
     if not await client.is_user_authorized():
         print("owner_session не авторизован")

@@ -75,7 +75,7 @@ print('Worker session created: worker2.session')
 ### 5. Проверьте конфигурацию
 
 ```bash
-python test_config.py
+python scripts/test_config.py
 ```
 
 Должно показать:
@@ -162,7 +162,7 @@ python serbian_discovery.py
 python resolver_agent.py
 
 # Проверка конфигурации
-python test_config.py
+python scripts/test_config.py
 
 # Запуск с watchdog (рекомендуется для продакшена)
 python watchdog_enhanced.py & python main.py

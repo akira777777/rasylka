@@ -4,10 +4,11 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(dotenv_path=ROOT / ".env")
 except ImportError:
     pass
 
@@ -22,7 +23,7 @@ async def main():
         print("API_ID/API_HASH не заданы")
         return
     results = {}
-    for sf in sorted(Path("sessions").glob("*.session")):
+    for sf in sorted((ROOT / "sessions").glob("*.session")):
         name = sf.stem
         try:
             client = TelegramClient(str(sf.with_suffix("")), API_ID, API_HASH)

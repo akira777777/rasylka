@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 """
 Быстрая проверка конфигурации перед запуском бота.
-Выполните: python test_config.py
+Выполните: python scripts/test_config.py
 """
 
 import json
 import os
 import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path=ROOT / ".env")
+except ImportError:
+    pass
 
 from config_loader import load_config
 
@@ -19,9 +29,10 @@ def check_setup():
     warnings = []
 
     # 1. Проверяем config.json (Telethon использует .session файлы, не bot_token.txt)
-    if os.path.exists("config.json"):
+    config_path = ROOT / "config.json"
+    if config_path.exists():
         try:
-            config = load_config()
+            config = load_config(str(config_path))
             print("[OK] config.json загружен корректно!")
 
             required_keys = ["interval_hours", "chat_ids"]
@@ -55,7 +66,14 @@ def check_setup():
 
     # 2. Проверяем .session файлы
     print("\n[DIR] Проверка .session файлов:")
-    session_files = [f for f in os.listdir(".") if f.endswith(".session")]
+    sessions_dir = ROOT / "sessions"
+    session_files = (
+        [f.name for f in sorted(sessions_dir.glob("*.session"))]
+        if sessions_dir.is_dir()
+        else []
+    )
+    if not session_files:
+        session_files = [f.name for f in sorted(ROOT.glob("*.session"))]
     if session_files:
         print(f"[OK] Найдено {len(session_files)} .session файлов:")
         for f in session_files[:10]:
@@ -63,18 +81,18 @@ def check_setup():
         if len(session_files) > 10:
             print(f"      ... и ещё {len(session_files) - 10}")
     else:
-        warnings.append("[WARN] .session файлы не найдены! Создайте их через Telethon (см. QUICK_START.md)")
+        warnings.append("[WARN] .session файлы не найдены! Создайте их через scripts/login.py (см. docs/QUICK_START.md)")
 
     # 3. Проверяем папку content/ и медиафайлы
     print("\n[DIR] Проверка медиафайлов:")
-    if os.path.exists("./content"):
+    content_dir = ROOT / "content"
+    if content_dir.exists():
         print("[OK] Папка content/ существует!")
-        files = [f for f in os.listdir("./content") if os.path.isfile(os.path.join("./content", f))]
+        files = [f.name for f in content_dir.iterdir() if f.is_file()]
         if len(files) > 0:
             print(f"   Найдено {len(files)} файлов:")
             for f in files[:5]:
-                full = os.path.join("./content", f)
-                size_mb = os.path.getsize(full) / (1024 * 1024)
+                size_mb = (content_dir / f).stat().st_size / (1024 * 1024)
                 print(f"      - {f} ({size_mb:.2f} MB)")
         else:
             warnings.append("[WARN] Папка content/ пуста! Добавьте медиафайлы.")
