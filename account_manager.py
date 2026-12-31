@@ -231,6 +231,15 @@ class AccountPool:
                 self._persist_state()
                 break
 
+    def remove_account(self, session_name: str) -> bool:
+        for i, acc in enumerate(self.accounts):
+            if acc.session_name == session_name:
+                self.accounts.pop(i)
+                self._persist_state()
+                self.logger.info("Аккаунт %s удалён из пула", session_name)
+                return True
+        return False
+
     def get_stats(self) -> list[dict]:
         return [
             {
@@ -253,11 +262,17 @@ class AccountPool:
                 return acc
         return None
 
-    async def join_all_chats(self, chat_identifiers: list) -> dict[str, bool]:
-        """Заставляет все активные аккаунты вступить в список чатов."""
+    async def join_all_chats(
+        self,
+        chat_identifiers: list,
+        allowed_sessions: Optional[set[str]] = None,
+    ) -> dict[str, bool]:
+        """Заставляет активные (и допущенные по allowed_sessions) аккаунты вступить в список чатов."""
         results: dict[str, bool] = {}
         for acc in self.accounts:
             if not acc.is_active:
+                continue
+            if allowed_sessions is not None and acc.session_name not in allowed_sessions:
                 continue
             for chat_id in chat_identifiers:
                 ok = await acc.join_chat(chat_id)

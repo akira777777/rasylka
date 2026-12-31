@@ -10,7 +10,7 @@ except ImportError:
     pass
 
 from telethon import TelegramClient, utils
-from config_loader import load_config, save_config
+from config_loader import resolve_session_path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("resolver_agent")
@@ -44,8 +44,9 @@ async def resolve_usernames(usernames):
         logger.error("TELETHON_API_ID и TELETHON_API_HASH не заданы в переменных окружения.")
         return {}
 
-    client = TelegramClient("tg_session", API_ID, API_HASH)
-    logger.info("--- Начинаем резолвинг %d чатов ---", len(usernames))
+    session_path = resolve_session_path()
+    client = TelegramClient(session_path, API_ID, API_HASH)
+    logger.info("--- Начинаем резолвинг %d чатов (сессия: %s) ---", len(usernames), session_path)
     resolved_ids = {}
 
     try:
@@ -96,7 +97,7 @@ async def main():
     results = await resolve_usernames(USERNAMES)
 
     print("\n=======================================")
-    print("✅ ИТОГОВЫЕ ID ДЛЯ ОБНОВЛЕНИЯ CONFIG.JSON:")
+    print("✅ ИТОГОВЫЕ ID ДЛЯ КАНДИДАТОВ (data/candidates.json):")
     print("=======================================")
     for username, chat_id in results.items():
         print(f"  {username}: {chat_id}")
@@ -104,9 +105,9 @@ async def main():
 
     added = save_resolved_ids_to_config(results)
     if added:
-        logger.info("Добавлено %d новых ID в config.json.", added)
+        logger.info("Добавлено %d новых кандидатов в data/candidates.json.", added)
     elif results:
-        logger.info("Все найденные ID уже присутствуют в config.json.")
+        logger.info("Все найденные ID уже присутствуют среди кандидатов.")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 🔍 Поиск сербских (Белград / Нови-Сад) локализованных групп и каналов.
 
 Использует Telethon для поиска по ключевым словам на сербском языке,
-фильтрует супергруппы и каналы, добавляет найденные chat_id в config.json.
+фильтрует супергруппы и каналы, сохраняет найденные чаты как кандидатов в data/candidates.json.
 """
 
 import asyncio
@@ -17,13 +17,13 @@ from telethon import TelegramClient
 from telethon.errors import FloodWaitError, RPCError
 from telethon.tl.types import Chat, Channel
 
-from config_loader import load_config, save_config
+from config_loader import load_config, resolve_session_path
 from account_manager import account_pool
 
 logger = logging.getLogger("serbian_discovery")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-# Ключевые слова для поиска белградских и 노висадских групп (кириллица + латиница)
+# Ключевые слова для поиска белградских и новисадских групп (кириллица + латиница)
 SERBIAN_KEYWORDS = [
     # Белград
     "Београд", "Beograd", "Белград", "Belgrade",
@@ -41,8 +41,8 @@ CITY_KEYWORDS = ["Београд", "Beograd", "Нови Сад", "Novi Sad", "Н
 
 
 class SerbianDiscovery:
-    def __init__(self, session_name: str = "tg_session"):
-        self.session_name = session_name
+    def __init__(self, session_name: Optional[str] = None):
+        self.session_name = resolve_session_path(session_name)
         self.client: Optional[TelegramClient] = None
         self.api_id = int(os.getenv("TELETHON_API_ID", "0") or "0")
         self.api_hash = os.getenv("TELETHON_API_HASH", "") or ""
@@ -155,8 +155,12 @@ class SerbianDiscovery:
         logger.warning("save_to_config устарел — найденные чаты сохраняются как кандидаты")
         return await self.save_as_candidates(chats)
 
-    async def join_all_accounts_to_chats(self, chats: list[dict]) -> dict[str, bool]:
-        """Заставляет все активные аккаунты из пула вступить в найденные чаты."""
+    async def join_all_accounts_to_chats(
+        self,
+        chats: list[dict],
+        allowed_sessions: Optional[set[str]] = None,
+    ) -> dict[str, bool]:
+        """Заставляет активные (и допущенные по allowed_sessions) аккаунты из пула вступить в найденные чаты."""
         from account_manager import account_pool
 
         identifiers = []
@@ -172,8 +176,8 @@ class SerbianDiscovery:
             logger.warning("Нет чатов для вступления")
             return {}
 
-        logger.info("Присоединяем все аккаунты к %d чатам...", len(identifiers))
-        results = await account_pool.join_all_chats(identifiers)
+        logger.info("Присоединяем аккаунты к %d чатам...", len(identifiers))
+        results = await account_pool.join_all_chats(identifiers, allowed_sessions=allowed_sessions)
         return results
 
 

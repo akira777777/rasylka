@@ -46,6 +46,22 @@ def save_config(config, file_path="config.json"):
                 logging.warning("Не удалось удалить временный файл конфигурации %s", temp_path)
 
 
+def resolve_session_path(session_name=None, config=None) -> str:
+    """Возвращает путь к Telethon-сессии (без суффикса .session) внутри sessions_dir."""
+    cfg = load_config() if config is None else config
+    name = (session_name or cfg.get("master_session") or "tg_session").strip()
+    p = Path(name)
+    if p.suffix == ".session":
+        p = p.with_suffix("")
+    # Если передан явный путь с каталогом или абсолютный путь — уважаем его
+    if p.is_absolute() or len(p.parts) > 1:
+        return str(p)
+    raw_dir = cfg.get("sessions_dir")
+    sessions_dir = Path(raw_dir) if raw_dir else Path("sessions")
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    return str(sessions_dir / p.name)
+
+
 def setup_logging(log_file="broadcast_bot.log"):
     """Настраивает логирование в файл и консоль."""
     import logging

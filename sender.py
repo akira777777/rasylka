@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
+import random
 import time
 import uuid
+from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from domain import Task, make_random_id
@@ -33,6 +36,8 @@ _PERMISSION_BLOCK_ERRORS: tuple = ()
 try:  # telethon может быть отсутствует в тестовом окружении — не падаем
     from telethon.errors import (
         ChatWriteForbiddenError, ChannelPrivateError, ChatAdminRequiredError,
+        UserBannedInChannelError, UserNotParticipantError, ChatRestrictedError,
+        PeerIdInvalidError, ChannelInvalidError,
         UserDeactivatedBanError,
         UnauthorizedError as _TelethonUnauthorized,
         FloodWaitError as _TelethonFloodWait,
@@ -41,7 +46,11 @@ try:  # telethon может быть отсутствует в тестовом 
     _SESSION_BLOCK_ERRORS = (
         _TelethonUnauthorized, UserDeactivatedBanError,
     )
-    _PERMISSION_BLOCK_ERRORS = (ChatWriteForbiddenError, ChannelPrivateError, ChatAdminRequiredError)
+    _PERMISSION_BLOCK_ERRORS = (
+        ChatWriteForbiddenError, ChannelPrivateError, ChatAdminRequiredError,
+        UserBannedInChannelError, UserNotParticipantError, ChatRestrictedError,
+        PeerIdInvalidError, ChannelInvalidError,
+    )
     FloodWaitError = _TelethonFloodWait
 except ImportError:  # pragma: no cover
     class FloodWaitError(Exception):
@@ -67,14 +76,15 @@ def _slowmode_seconds(exc: BaseException) -> int:
         return int(m.group(1))
     return int(getattr(exc, "seconds", 0) or 0) or 30
 
-async def execute_task(store: PipelineStore, task: Task, client, live: bool = True) -> SendResult:
+async def execute_task(store: PipelineStore, task: Task, client, live: bool = True,
+                       anti_ban: Optional[dict] = None) -> SendResult:
     """Выполняет одно задание: проверки → (dry-run | вызов Telegram) → статус.
 
     client — объект с async-методом send_message(chat_id, text, random_id=...)
     (Telethon или имитация в тестах).
     """
     # Повторные проверки непосредственно перед вызовом Telegram
-    guard = pre_send_check(store, task)
+    guard = pre_send_check(store, task, anti_ban=anti_ban)
     if not guard.ok:
         apply_guard_result(store, task, guard)
         return SendResult(guard.new_status or "blocked", guard.reason)
@@ -194,6 +204,8 @@ async def run_queue(store: PipelineStore,
                     max_tasks: Optional[int] = None,
                     poll_seconds: float = 2.0,
                     inter_task_delay: float = 0.0,
+                    jitter_seconds: float = 0.0,
+                    anti_ban: Optional[dict] = None,
                     stop_check: Optional[Callable[[], bool]] = None) -> int:
     """Воркер очереди: забирает задания через claim_task и выполняет их.
 
@@ -241,8 +253,9 @@ async def run_queue(store: PipelineStore,
                 store.update_task(task)
                 continue
 
+        last_result: Optional[SendResult] = None
         try:
-            await execute_task(store, task, client, live=live)
+            last_result = await execute_task(store, task, client, live=live, anti_ban=anti_ban)
             processed += 1
         except Exception as e:  # защита воркера от падения на одном задании
             logger.exception("Воркер %s упал на задании %s: %s", worker_id, task.id, e)
@@ -254,8 +267,22 @@ async def run_queue(store: PipelineStore,
             processed += 1
         if max_tasks is not None and processed >= max_tasks:
             break
-        if inter_task_delay > 0 and (stop_check is None or not stop_check()):
-            await asyncio.sleep(inter_task_delay)
+        should_sleep = (
+            inter_task_delay > 0
+            and live
+            and (last_result is None or last_result.status not in ("blocked", "paused", "needs_approval"))
+        )
+        if should_sleep and (stop_check is None or not stop_check()):
+            delay = (
+                max(0.0, inter_task_delay + random.uniform(-jitter_seconds, jitter_seconds))
+                if jitter_seconds > 0
+                else inter_task_delay
+            )
+            slept = 0.0
+            while slept < delay and (stop_check is None or not stop_check()):
+                chunk = min(5.0, delay - slept)
+                await asyncio.sleep(chunk)
+                slept += chunk
     return processed
 
 
@@ -275,13 +302,28 @@ async def _mtproto_send(client, task: Task) -> Optional[int]:
     в тестах работают через обычный send_message.
     """
     if _is_telethon_client(client):
-        from telethon.tl.functions.messages import SendMessageRequest
-        from telethon.tl.types import InputMediaUploadedPhoto, InputMediaUploadedDocument
-        entity = await client.get_entity(task.chat_id)
+        from telethon.tl.functions.messages import SendMediaRequest, SendMessageRequest
+        from telethon.tl.types import (
+            DocumentAttributeFilename,
+            InputMediaUploadedDocument,
+            InputMediaUploadedPhoto,
+        )
         media = None
         if task.media_filename:
-            from pathlib import Path
-            media_path = Path("content") / task.media_filename
+            filename = task.media_filename.strip()
+            content_dir = Path("content").resolve()
+            if (
+                not filename
+                or Path(filename).name != filename
+                or "/" in filename
+                or "\\" in filename
+            ):
+                raise ValueError(f"Недопустимое имя медиафайла: {task.media_filename!r}")
+            media_path = (content_dir / filename).resolve()
+            if media_path.parent != content_dir:
+                raise ValueError(f"Путь к медиафайлу выходит за пределы content/: {task.media_filename!r}")
+        entity = await client.get_entity(task.chat_id)
+        if task.media_filename:
             if media_path.exists():
                 uploaded = await client.upload_file(str(media_path))
                 ext = media_path.suffix.lower()
@@ -289,11 +331,20 @@ async def _mtproto_send(client, task: Task) -> Optional[int]:
                 if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
                     media = InputMediaUploadedPhoto(file=uploaded)
                 else:
-                    media = InputMediaUploadedDocument(file=uploaded)
+                    mime_type = mimetypes.guess_type(media_path.name)[0] or "application/octet-stream"
+                    media = InputMediaUploadedDocument(
+                        file=uploaded,
+                        mime_type=mime_type,
+                        attributes=[DocumentAttributeFilename(file_name=media_path.name)],
+                    )
             else:
                 logger.warning("Медиа %s не найдено — отправляю только текст", task.media_filename)
-        result = await client(SendMessageRequest(peer=entity, message=task.text,
-                                                 random_id=task.random_id, media=media))
+        if media is not None:
+            result = await client(SendMediaRequest(peer=entity, media=media, message=task.text,
+                                                   random_id=task.random_id))
+        else:
+            result = await client(SendMessageRequest(peer=entity, message=task.text,
+                                                     random_id=task.random_id))
         for upd in getattr(result, "updates", []):
             msg = getattr(upd, "message", None)
             mid = getattr(msg, "id", None)

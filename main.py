@@ -118,41 +118,55 @@ async def _pipeline_mode(live: bool):
         await acc.connect()
         return acc.client
 
-    while not STOP_EVENT.is_set():
-        if store.is_halted():
-            logger.warning("Аварийная остановка (HALT) — цикл приостановлен")
-            await asyncio.sleep(30)
-            continue
-        processed = await run_queue(store, client_provider, live=live,
-                                    poll_seconds=5, stop_check=STOP_EVENT.is_set)
-        if processed:
-            logger.info("За цикл обработано заданий: %d", processed)
-        # Пауза между проходами очереди
-        slept = 0
-        while slept < 60 and not STOP_EVENT.is_set():
-            await asyncio.sleep(5)
-            slept += 5
+    try:
+        while not STOP_EVENT.is_set():
+            if store.is_halted():
+                logger.warning("Аварийная остановка (HALT) — цикл приостановлен")
+                await asyncio.sleep(30)
+                continue
+            config = load_config()
+            anti_ban = config.get("anti_ban", {}) if isinstance(config, dict) else {}
+            stealth_mode = bool(config.get("stealth_mode", False)) if isinstance(config, dict) else False
+            pause = float(config.get("pause_between_messages", 60)) if live and isinstance(config, dict) else 0.0
+            jitter = float(anti_ban.get("random_jitter_seconds", 45)) if (live and stealth_mode) else 0.0
+            processed = await run_queue(
+                store,
+                client_provider,
+                live=live,
+                poll_seconds=5,
+                inter_task_delay=pause,
+                jitter_seconds=jitter,
+                anti_ban=anti_ban,
+                max_tasks=1000,
+                stop_check=STOP_EVENT.is_set,
+            )
+            if processed:
+                logger.info("За цикл обработано заданий: %d", processed)
+            # Пауза между проходами очереди
+            slept = 0
+            while slept < 60 and not STOP_EVENT.is_set():
+                await asyncio.sleep(5)
+                slept += 5
+    finally:
+        if live:
+            try:
+                await orchestrator.disconnect_all()
+            except Exception:
+                pass
 
 
 async def main_async():
     live = os.getenv("BROADCAST_LIVE", "").strip() == "1"
+    legacy = ("--legacy" in sys.argv) or (os.getenv("BROADCAST_LEGACY", "").strip() == "1")
     logger.info("=" * 50)
     logger.info("Запуск Telegram Broadcast Bot v4.0 (Multi-Account Telethon)")
-    logger.info("Режим: %s", "LIVE" if live else "DRY-RUN (реальная отправка выключена)")
+    mode_label = (
+        "LIVE LEGACY (orchestrator)" if (live and legacy)
+        else "LIVE (конвейер, BROADCAST_LIVE=1)" if live
+        else "DRY-RUN (реальная отправка выключена)"
+    )
+    logger.info("Режим: %s", mode_label)
     logger.info("=" * 50)
-
-    if not live:
-        # Dry-run по умолчанию: конвейер без обращения к Telegram.
-        # Пишем PID, чтобы watchdog_enhanced.py не плодил дубликаты процессов.
-        write_pid(os.getpid())
-        try:
-            await _pipeline_mode(live=False)
-        finally:
-            remove_pid()
-        return
-
-    pid = os.getpid()
-    write_pid(pid)
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -160,6 +174,30 @@ async def main_async():
             loop.add_signal_handler(sig, handle_signal)
         except NotImplementedError:
             pass
+
+    if not legacy:
+        # Единый безопасный путь конвейера для dry-run и live (BROADCAST_LIVE=1).
+        # Пишем PID, чтобы watchdog_enhanced.py не плодил дубликаты процессов.
+        write_pid(os.getpid())
+        try:
+            await _pipeline_mode(live=live)
+        finally:
+            remove_pid()
+            logger.info("PID-файл очищен. Бот остановлен.")
+        return
+
+    if not live:
+        logger.warning("Флаг --legacy без BROADCAST_LIVE=1 игнорируется; запуск в DRY-RUN.")
+        write_pid(os.getpid())
+        try:
+            await _pipeline_mode(live=False)
+        finally:
+            remove_pid()
+            logger.info("PID-файл очищен. Бот остановлен.")
+        return
+
+    pid = os.getpid()
+    write_pid(pid)
 
     try:
         config = load_config()

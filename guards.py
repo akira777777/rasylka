@@ -94,6 +94,12 @@ def pre_send_check(store: PipelineStore, task: Task, anti_ban: Optional[dict] = 
         return GuardResult(False, f"владелец аккаунта {task.account_session} не дал согласия", "blocked")
     if not account.is_active:
         return GuardResult(False, f"аккаунт {task.account_session} деактивирован", "blocked")
+    if account.spambot_status == "restricted":
+        return GuardResult(
+            False,
+            f"аккаунт {task.account_session} имеет ограничение @SpamBot",
+            "blocked",
+        )
 
     # 5. Разрешение для пары (чат, аккаунт)
     perms = [
@@ -108,8 +114,15 @@ def pre_send_check(store: PipelineStore, task: Task, anti_ban: Optional[dict] = 
             reason = f"нет разрешения администратора для чата {task.chat_id} и аккаунта {task.account_session}"
         return GuardResult(False, reason, "blocked")
 
-    # 6. Частота публикаций в чат
+    # 6. Проверка «Я не бот» и частота публикаций в чат
     perm = perms[0]
+    if perm.human_check_status in ("pending", "unchecked"):
+        return GuardResult(
+            False,
+            f"проверка «Я не бот» не подтверждена для чата {task.chat_id} и аккаунта {task.account_session} "
+            f"(статус: {perm.human_check_status})",
+            "blocked",
+        )
     sent = store.sent_today_count(task.chat_id)
     if sent >= perm.frequency_per_day:
         return GuardResult(

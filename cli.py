@@ -244,10 +244,24 @@ def cmd_run(store: PipelineStore, args) -> int:
         return acc.client
 
     async def _run():
+        from config_loader import load_config
+        config = load_config()
+        anti_ban = config.get("anti_ban", {}) if isinstance(config, dict) else {}
+        stealth_mode = bool(config.get("stealth_mode", False)) if isinstance(config, dict) else False
+        pause = float(config.get("pause_between_messages", 60)) if args.live else 0.0
+        jitter = float(anti_ban.get("random_jitter_seconds", 45)) if (args.live and stealth_mode) else 0.0
         # CLI-прогон конечен: вычерпываем очередь и завершаемся
         # (бесконечный режим — это main.py / веб-панель)
         max_tasks = args.max_tasks if args.max_tasks is not None else 1_000_000
-        return await run_queue(store, client_provider, live=args.live, max_tasks=max_tasks)
+        return await run_queue(
+            store,
+            client_provider,
+            live=args.live,
+            max_tasks=max_tasks,
+            inter_task_delay=pause,
+            jitter_seconds=jitter,
+            anti_ban=anti_ban,
+        )
 
     processed = asyncio.run(_run())
     print(f"Обработано заданий: {processed}")

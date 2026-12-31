@@ -53,6 +53,7 @@ def campaign_fingerprint(campaign: "Campaign") -> str:
     """
     parts = [
         campaign.text.strip(),
+        campaign.media_filename or "",
         "|".join(str(c) for c in sorted(campaign.chat_ids)),
         "|".join(f"{cid}={campaign.assignments.get(str(cid), '')}" for cid in sorted(campaign.chat_ids, key=str)),
     ]
@@ -91,6 +92,10 @@ class Candidate:
 # ----------------------------------------------------------------------
 # Реестр аккаунтов и разрешений
 # ----------------------------------------------------------------------
+SPAMBOT_STATUSES = ("unchecked", "clean", "restricted")
+HUMAN_CHECK_STATUSES = ("not_required", "pending", "verified", "unchecked")
+
+
 @dataclass
 class AccountRecord:
     session_name: str
@@ -98,6 +103,9 @@ class AccountRecord:
     owner_consent: bool = False      # явное согласие владельца на автоматические действия
     consent_at: Optional[float] = None
     is_active: bool = True
+    spambot_status: str = "unchecked"  # unchecked | clean | restricted
+    spambot_checked_at: Optional[float] = None
+    spambot_note: str = ""
     note: str = ""
 
     def to_dict(self) -> dict:
@@ -119,6 +127,7 @@ class Permission:
     topic: str = ""                  # тема публикаций
     frequency_per_day: int = 1       # частота публикаций
     admin_confirmation: str = ""     # чем подтверждено разрешение администратора
+    human_check_status: str = "not_required"  # not_required | pending | verified | unchecked
     valid_until: Optional[float] = None  # срок разрешения (если зафиксирован)
     status: str = "active"
     granted_by: str = "operator"

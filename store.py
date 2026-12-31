@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -274,8 +275,39 @@ class PipelineStore:
             pauses.get(kind, {}).pop(key, None)
             _atomic_write_json(self._path("pauses"), pauses)
 
+    def list_active_pauses(self) -> list[dict]:
+        """Возвращает список активных пауз с остатком времени в секундах."""
+        now = time.time()
+        pauses = self._read_pauses()
+        items: list[dict] = []
+        for kind in ("account", "chat", "campaign"):
+            bucket = pauses.get(kind, {})
+            if not isinstance(bucket, dict):
+                continue
+            for key, until in bucket.items():
+                try:
+                    until_f = float(until)
+                except (TypeError, ValueError):
+                    continue
+                if until_f > now:
+                    items.append({
+                        "kind": kind,
+                        "key": str(key),
+                        "pause_until": until_f,
+                        "remaining_seconds": int(math.ceil(until_f - now)),
+                    })
+        return items
+
     def is_halted(self) -> bool:
         return self.halt_file.exists()
+
+    def get_halt_reason(self) -> str:
+        if not self.halt_file.exists():
+            return ""
+        try:
+            return self.halt_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
 
     def set_halt(self, reason: str = "") -> None:
         self.halt_file.write_text(reason or "аварийная остановка", encoding="utf-8")
@@ -366,11 +398,15 @@ class PipelineStore:
         return None
 
     def sent_today_count(self, chat_id: int) -> int:
-        """Сколько подтверждённых публикаций в чат за последние сутки."""
+        """Сколько подтверждённых (не dry-run) публикаций в чат за последние сутки."""
         cutoff = time.time() - 86400
         count = 0
         for d in self._read("tasks"):
-            if d.get("chat_id") == chat_id and d.get("status") == "sent":
+            if (
+                d.get("chat_id") == chat_id
+                and d.get("status") == "sent"
+                and not d.get("dry_run")
+            ):
                 if float(d.get("sent_at") or 0) >= cutoff:
                     count += 1
         return count
