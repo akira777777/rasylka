@@ -31,6 +31,8 @@ def dashboard_sessions(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "account_manager", SimpleNamespace(account_pool=pool))
     monkeypatch.setitem(sys.modules, "orchestrator", SimpleNamespace(orchestrator=None))
     monkeypatch.chdir(tmp_path)
+    import dotenv
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
     monkeypatch.delenv("WEB_ADMIN_TOKEN", raising=False)
 
     sessions_dir = tmp_path / "sessions"
