@@ -336,6 +336,7 @@ def test_account_connect_checks_authorized_and_connected(monkeypatch):
     assert acc.client is None
 
     state["authorized"] = True
+    state["connect_calls"] = 0
 
     async def _reconnect_flow():
         c1 = await acc.connect()
