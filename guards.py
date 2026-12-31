@@ -23,6 +23,7 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
+from config_loader import DEFAULT_TIMEZONE, get_current_hour
 from domain import Task
 from store import PipelineStore
 
@@ -46,8 +47,8 @@ def check_global(store: PipelineStore) -> GuardResult:
 def _is_night_hour(anti_ban: dict, hour: Optional[int] = None) -> bool:
     if not anti_ban.get("avoid_night_sending", False):
         return False
-    import time
-    h = time.localtime().tm_hour if hour is None else hour
+    tz_name = anti_ban.get("timezone") or DEFAULT_TIMEZONE
+    h = get_current_hour(tz_name) if hour is None else hour
     start = int(anti_ban.get("stealth_hours_start", 22))
     end = int(anti_ban.get("stealth_hours_end", 8))
     if start > end:

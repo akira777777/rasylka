@@ -1,11 +1,13 @@
 """Импорт ссылок оператора («Собаки в Сербии · 58 ссылок», Telegram-часть).
 
-Резолвит юзернеймы через owner_session и сохраняет КАНДИДАТОВ с источником,
-гео, темой и известными правилами публикаций из PDF. В очередь ничего не ставит.
+Резолвит юзернеймы через указанную сессию (по умолчанию master_session / tg_session)
+и сохраняет КАНДИДАТОВ с источником, гео, темой и известными правилами публикаций из PDF.
+В очередь ничего не ставит.
 
-Запуск: python scripts/import_operator_links.py
+Запуск: python scripts/import_operator_links.py [session_name]
 """
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -58,12 +60,19 @@ LINKS = [
 
 
 async def main():
+    default_session = "tg_session"
+    try:
+        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        default_session = cfg.get("master_session", default_session)
+    except Exception:
+        pass
+    session_name = sys.argv[1] if len(sys.argv) > 1 else default_session
     api_id = int(os.getenv("TELETHON_API_ID") or os.getenv("API_ID") or "0")
     api_hash = os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH") or ""
-    client = TelegramClient(str(ROOT / "sessions" / "owner_session"), api_id, api_hash)
+    client = TelegramClient(str(ROOT / "sessions" / session_name), api_id, api_hash)
     await client.connect()
     if not await client.is_user_authorized():
-        print("owner_session не авторизован")
+        print(f"{session_name} не авторизован")
         return
 
     store = PipelineStore()

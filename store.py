@@ -25,9 +25,50 @@ from typing import Optional
 
 from domain import Candidate, Campaign, Permission, AccountRecord, Task
 
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
 logger = logging.getLogger("store")
 
 LOCK_STALE_SECONDS = 120
+
+
+def _read_lock_pid(path: Path) -> Optional[int]:
+    try:
+        raw = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not raw:
+        return None
+    first = raw.split()[0]
+    try:
+        pid = int(first)
+        return pid if pid > 0 else None
+    except ValueError:
+        return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if psutil is not None:
+        try:
+            return bool(psutil.pid_exists(pid))
+        except Exception:
+            pass
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return True
 
 
 class StoreLockError(RuntimeError):
@@ -51,10 +92,15 @@ class _FileLock:
                 os.close(fd)
                 return self
             except FileExistsError:
-                # Сбитый лок от мёртвого процесса — выкидываем
+                # Сбитый лок от мёртвого процесса или протухший по таймауту — выкидываем
                 try:
                     stat = os.stat(self.path)
                     if time.time() - stat.st_mtime > LOCK_STALE_SECONDS:
+                        self.path.unlink(missing_ok=True)
+                        continue
+                    lock_pid = _read_lock_pid(self.path)
+                    if lock_pid is not None and not _is_pid_alive(lock_pid):
+                        logger.warning("Снят устаревший лок %s (PID %d не существует)", self.path, lock_pid)
                         self.path.unlink(missing_ok=True)
                         continue
                 except OSError:

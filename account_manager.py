@@ -10,7 +10,7 @@ from telethon import TelegramClient
 from telethon.errors import FloodWaitError, RPCError, UserAlreadyParticipantError
 from telethon.tl.functions.channels import JoinChannelRequest
 
-from config_loader import load_config
+from config_loader import load_config, save_config
 
 logger = logging.getLogger(__name__)
 
@@ -365,8 +365,8 @@ class AccountPool:
                     "daily_reset_at": acc.daily_reset_at,
                     "banned_in_chats": list(acc.banned_in_chats),
                 })
-            with open(self.state_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            if not save_config(data, self.state_file):
+                self.logger.error("Не удалось сохранить состояние аккаунтов в %s", self.state_file)
         except Exception as e:
             self.logger.error("Не удалось сохранить состояние аккаунтов: %s", e)
 

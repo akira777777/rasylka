@@ -2,7 +2,27 @@ import json
 import logging
 import os
 import tempfile
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+DEFAULT_TIMEZONE = "Europe/Belgrade"
+_missing_tz_warned: set[str] = set()
+
+
+def get_current_hour(tz_name: str | None = None) -> int:
+    """Возвращает текущий час в указанной таймзоне (по умолчанию Europe/Belgrade)."""
+    name = (tz_name or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+    try:
+        return datetime.now(ZoneInfo(name)).hour
+    except ZoneInfoNotFoundError:
+        if name not in _missing_tz_warned:
+            _missing_tz_warned.add(name)
+            logging.warning(
+                "Таймзона %s не найдена (установите tzdata) — используется локальное время машины",
+                name,
+            )
+        return datetime.now().hour
 
 
 def load_config(file_path="config.json", *, strict=False):

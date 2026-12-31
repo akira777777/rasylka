@@ -1,6 +1,7 @@
 import os
+from pathlib import Path
 
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(Path(__file__).resolve().parent)
 
 from web_manager import app, check_auth_config
 

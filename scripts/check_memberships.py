@@ -22,8 +22,9 @@ from telethon.errors import (
     UnauthorizedError, UserNotParticipantError, FloodWaitError, RPCError,
 )
 
-CHAT_IDS = json.load(open(ROOT / "config.json", encoding="utf-8")).get("chat_ids", [])
-CHAT_IDS = [c for c in CHAT_IDS if c < 0]  # только группы/каналы (-100...)
+_CONFIG = json.load(open(ROOT / "config.json", encoding="utf-8"))
+MASTER_SESSION = _CONFIG.get("master_session", "tg_session")
+CHAT_IDS = [c for c in _CONFIG.get("chat_ids", []) if c < 0]  # только группы/каналы (-100...)
 
 
 async def probe_and_check(name: str, deep: bool):
@@ -83,7 +84,7 @@ async def main():
         return
     names = sys.argv[1:] or [sf.stem for sf in sorted((ROOT / "sessions").glob("*.session"))]
     for name in names:
-        deep = name in ("owner_session",) or (len(names) == 1)
+        deep = name in (MASTER_SESSION,) or (len(names) == 1)
         await probe_and_check(name, deep)
 
 

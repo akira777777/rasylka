@@ -24,42 +24,20 @@ WEB_ADMIN_TOKEN=your_secure_random_token_here
 
 ### 2. Создайте .session файлы для каждого аккаунта
 
-Для каждого аккаунта, который будет участвовать в рассылке, создайте .session файл:
+Для каждого аккаунта, который будет участвовать в рассылке, создайте `.session` файл в каталоге `sessions/` с помощью скрипта `scripts/login.py`:
 
 ```bash
 # Мастер-аккаунт (управляет членством в чатах, не рассылает)
-python -c "
-from telethon import TelegramClient
-import os, asyncio
-c = TelegramClient('tg_session', int(os.getenv('TELETHON_API_ID')), os.getenv('TELETHON_API_HASH'))
-asyncio.run(c.start())
-print('Master session created: tg_session.session')
-"
-```
+python scripts/login.py tg_session +381600000000
 
-```bash
 # Рабочий аккаунт №1 (рассылает сообщения)
-python -c "
-from telethon import TelegramClient
-import os, asyncio
-c = TelegramClient('worker1', int(os.getenv('TELETHON_API_ID')), os.getenv('TELETHON_API_HASH'))
-asyncio.run(c.start())
-print('Worker session created: worker1.session')
-"
-```
+python scripts/login.py worker1 +381600000001
 
-```bash
 # Рабочий аккаунт №2 (рассылает сообщения)
-python -c "
-from telethon import TelegramClient
-import os, asyncio
-c = TelegramClient('worker2', int(os.getenv('TELETHON_API_ID')), os.getenv('TELETHON_API_HASH'))
-asyncio.run(c.start())
-print('Worker session created: worker2.session')
-"
+python scripts/login.py worker2 +381600000002
 ```
 
-> **Важно:** При первом запуске Telethon запросит номер телефона и код из Telegram. Вводите их в консоли. Сессия сохранится в `.session` файл.
+> **Важно:** При запуске Telethon запросит код подтверждения из Telegram (и пароль 2FA, если включён). Вводите их в консоли. Сессия сохранится в `sessions/<name>.session`.
 
 ### 3. Получите ID групп от @getmyidbot
 
@@ -136,6 +114,7 @@ python -m pytest tests/
 | `anti_ban.avoid_night_sending` | Избегать ночное время | `true` |
 | `anti_ban.stealth_hours_start` | Начало ночного режима (час) | `22` |
 | `anti_ban.stealth_hours_end` | Конец ночного режима (час) | `8` |
+| `anti_ban.timezone` | Таймзона для ночного режима (IANA) | `"Europe/Belgrade"` |
 
 ---
 
@@ -155,7 +134,7 @@ python -m pytest tests/
 ## 🔧 Полезные команды
 
 ```bash
-# Поиск сербских чатов (Белград/Нови-Сад) и добавление в config.json
+# Поиск сербских чатов (Белград/Нови-Сад) и сохранение кандидатов в data/candidates.json
 python serbian_discovery.py
 
 # Резолвинг юзернеймов в chat_id

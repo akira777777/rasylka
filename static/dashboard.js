@@ -317,9 +317,13 @@ async function loadAccounts(btn) {
                 <td>${esc(acc.failure_count)}</td>
                 <td>${esc(acc.banned_chats_count)}</td>
                 <td>${cooldownHtml}</td>
-                <td><button type="button" class="btn btn-secondary">Сбросить</button></td>
+                <td>
+                    <button type="button" class="btn btn-secondary" data-reset>Сбросить</button>
+                    <button type="button" class="btn btn-danger" data-remove>Убрать из пула</button>
+                </td>
             `;
-            tr.querySelector('button').addEventListener('click', () => resetAccount(acc.session));
+            tr.querySelector('[data-reset]').addEventListener('click', () => resetAccount(acc.session));
+            tr.querySelector('[data-remove]').addEventListener('click', () => removeAccount(acc.session));
             tbody.appendChild(tr);
         });
     } catch (error) {
@@ -335,6 +339,19 @@ async function resetAccount(sessionName) {
         const result = await callApi('accounts/reset', 'POST', { session_name: sessionName });
         showAlert('success', result.message);
         loadAccounts();
+        checkStatus();
+    } catch (error) {
+        showAlert('danger', error.message);
+    }
+}
+
+async function removeAccount(sessionName) {
+    if (!confirm(`Убрать аккаунт ${sessionName} из пула? Файл .session останется на диске.`)) return;
+    try {
+        const result = await callApi('accounts/remove', 'POST', { session_name: sessionName });
+        showAlert('success', result.message);
+        loadAccounts();
+        loadSessions();
         checkStatus();
     } catch (error) {
         showAlert('danger', error.message);
@@ -406,7 +423,8 @@ async function masterInviteWorkers(btn) {
     try {
         const result = await callApi('master/invite_workers', 'POST', { chat_id: chatId });
         resultEl.textContent = `${result.message}\n\n${JSON.stringify(result.results, null, 2)}`;
-        if (result.ok) showAlert('success', result.message); else showAlert('danger', result.error || 'Ошибка');
+        if (result.ok) showAlert('success', result.message);
+        else showAlert('danger', result.message || result.error || 'Ошибка');
         loadMasterStats();
     } catch (error) {
         resultEl.textContent = `Ошибка: ${error.message}`;
@@ -432,7 +450,10 @@ async function discoverSerbian(btn) {
     try {
         const result = await callApi('discover/serbian', 'POST', { limit_per_keyword: limit, join_accounts: joinAccounts });
         let summary = `${result.message}\n\n`;
-        summary += `Найдено: ${result.found}, добавлено в config.json: ${result.added}\n`;
+        summary += `Найдено: ${result.found}, новых кандидатов (data/candidates.json): ${result.added}\n`;
+        if (result.skipped_without_consent && result.skipped_without_consent.length > 0) {
+            summary += `Пропущены без согласия владельца: ${result.skipped_without_consent.join(', ')}\n`;
+        }
         if (result.joined && Object.keys(result.joined).length > 0) {
             summary += '\nПрисоединение аккаунтов:\n';
             for (const [key, val] of Object.entries(result.joined)) {
@@ -447,7 +468,7 @@ async function discoverSerbian(btn) {
         }
         resultEl.textContent = summary;
         showAlert('success', result.message);
-        loadConfigData();
+        loadPipeline();
     } catch (error) {
         resultEl.textContent = `Ошибка: ${error.message}`;
         showAlert('danger', error.message);
@@ -556,15 +577,50 @@ async function deleteSession(filename) {
     }
 }
 
+let pendingLoginSession = '';
+
 async function createSession(btn) {
     const name = document.getElementById('newSessionName').value.trim();
+    const phone = document.getElementById('newSessionPhone').value.trim();
     if (!name) { showAlert('danger', 'Введите имя сессии'); return; }
     if (!/^[a-zA-Z0-9_-]+$/.test(name)) { showAlert('danger', 'Имя сессии: только буквы, цифры, _ и -'); return; }
+    if (!phone) { showAlert('danger', `Введите номер телефона или запустите в терминале: python scripts/login.py ${name} <phone>`); return; }
     setButtonLoading(btn, true);
-    showAlert('warning', `Создание сессии "${name}" запущено в консоли сервера. Введите номер телефона и код в терминале, где запущен web_manager.py.`);
     try {
-        const result = await callApi('sessions/create', 'POST', { name });
-        showAlert('success', result.message || `Сессия ${name} создана. Проверьте консоль сервера.`);
+        const result = await callApi('sessions/create', 'POST', { name, phone });
+        pendingLoginSession = name;
+        document.getElementById('sessionStep2').classList.remove('hidden');
+        document.getElementById('sessionVerifyPrompt').textContent = result.message || 'Введите код из Telegram.';
+        document.getElementById('newSessionCode').value = '';
+        document.getElementById('newSessionPassword').value = '';
+        showAlert('success', result.message || 'Код подтверждения отправлен.');
+    } catch (error) {
+        showAlert('danger', error.message);
+    } finally {
+        setButtonLoading(btn, false);
+    }
+}
+
+async function verifySessionLogin(btn) {
+    const name = pendingLoginSession || document.getElementById('newSessionName').value.trim();
+    const code = document.getElementById('newSessionCode').value.trim();
+    const password = document.getElementById('newSessionPassword').value;
+    if (!name) { showAlert('danger', 'Сначала запросите код для сессии.'); return; }
+    setButtonLoading(btn, true);
+    try {
+        const result = await callApi('sessions/login/verify', 'POST', { name, code, password });
+        if (result.needs_password) {
+            document.getElementById('sessionVerifyPrompt').textContent = result.message || 'Введите пароль 2FA.';
+            showAlert('warning', result.message || 'Требуется пароль 2FA.');
+            return;
+        }
+        showAlert('success', result.message || `Сессия ${name} авторизована.`);
+        pendingLoginSession = '';
+        document.getElementById('sessionStep2').classList.add('hidden');
+        document.getElementById('newSessionName').value = '';
+        document.getElementById('newSessionPhone').value = '';
+        document.getElementById('newSessionCode').value = '';
+        document.getElementById('newSessionPassword').value = '';
         loadSessions();
     } catch (error) {
         showAlert('danger', error.message);
@@ -573,30 +629,412 @@ async function createSession(btn) {
     }
 }
 
+async function cancelSessionLogin() {
+    const name = pendingLoginSession || document.getElementById('newSessionName').value.trim();
+    if (name) {
+        try { await callApi('sessions/login/cancel', 'POST', { name }); } catch (_) { /* ignore */ }
+    }
+    pendingLoginSession = '';
+    document.getElementById('sessionStep2').classList.add('hidden');
+    document.getElementById('newSessionCode').value = '';
+    document.getElementById('newSessionPassword').value = '';
+    showAlert('warning', 'Авторизация сессии отменена.');
+}
+
 // --- Pipeline ---
 function esc(s) { const d = document.createElement('div'); d.textContent = String(s ?? ''); return d.innerHTML; }
+
+let editingCampaignId = null;
+let pipelineCampaignsCache = [];
+
+function todaySlot() {
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function ensureQueueSlotValue() {
+    const slotInput = document.getElementById('queueSlot');
+    if (slotInput && !slotInput.value.trim()) slotInput.value = todaySlot();
+}
+
+function parseAssignmentsText(raw) {
+    const out = {};
+    (raw || '').split('\n').forEach(line => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        const eq = trimmed.indexOf('=');
+        const colon = trimmed.indexOf(':');
+        const sep = eq >= 0 ? eq : colon;
+        if (sep <= 0) throw new Error(`Неверный формат назначения: "${trimmed}". Используйте chat_id=session.`);
+        const key = trimmed.slice(0, sep).trim();
+        const val = trimmed.slice(sep + 1).trim();
+        if (!key || !val) throw new Error(`Пустой ключ или сессия в строке: "${trimmed}".`);
+        out[key] = val;
+    });
+    return out;
+}
+
+function formatAssignmentsText(obj) {
+    return Object.entries(obj || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+}
+
+function campaignStatusBadge(status) {
+    if (status === 'approved') return 'badge-active';
+    if (status === 'needs_reapproval' || status === 'paused') return 'badge-cooldown';
+    if (status === 'rejected') return 'badge-inactive';
+    return '';
+}
+
+function renderCampaigns(campaigns) {
+    pipelineCampaignsCache = campaigns || [];
+    const el = document.getElementById('pipelineCampaigns');
+    el.innerHTML = '';
+    if (!pipelineCampaignsCache.length) {
+        el.textContent = '(пусто)';
+        return;
+    }
+    pipelineCampaignsCache.forEach(c => {
+        const row = document.createElement('div');
+        const badgeCls = campaignStatusBadge(c.status);
+        const mediaText = c.media_filename ? ` | медиа: ${esc(c.media_filename)}` : '';
+        row.innerHTML = `
+            <div><b>${esc(c.title)}</b> <span class="badge ${badgeCls}">${esc(c.status)}</span></div>
+            <div class="item-meta">ID: <code>${esc(c.id)}</code> | чатов: ${esc((c.chat_ids || []).length)}${mediaText}</div>
+            <div class="item-actions">
+                <button type="button" class="btn btn-secondary" data-preview>Предпросмотр</button>
+                <button type="button" class="btn btn-secondary" data-edit>Редактировать</button>
+                ${c.status !== 'approved' ? '<button type="button" class="btn btn-primary" data-approve>Утвердить</button>' : ''}
+                ${c.status === 'approved' ? '<button type="button" class="btn btn-warning" data-build-queue>В очередь</button>' : ''}
+            </div>
+            <pre class="code campaign-preview hidden"></pre>
+        `;
+        const previewEl = row.querySelector('.campaign-preview');
+        row.querySelector('[data-preview]').addEventListener('click', () => {
+            if (!previewEl.classList.contains('hidden')) {
+                previewEl.classList.add('hidden');
+                return;
+            }
+            const lines = [
+                `Статус: ${c.status}`,
+                `Чаты: ${(c.chat_ids || []).join(', ')}`,
+                `Назначения: ${formatAssignmentsText(c.assignments) || '(не заданы)'}`,
+                `Медиа: ${c.media_filename || '(нет)'}`,
+                `Отпечаток: ${c.approved_fingerprint || '(не утверждена)'}`,
+                '',
+                'Текст:',
+                c.text || '(пусто)',
+            ];
+            previewEl.textContent = lines.join('\n');
+            previewEl.classList.remove('hidden');
+        });
+        row.querySelector('[data-edit]').addEventListener('click', () => startEditCampaign(c));
+        row.querySelector('[data-approve]')?.addEventListener('click', () => approveCampaign(c.id));
+        row.querySelector('[data-build-queue]')?.addEventListener('click', () => buildCampaignQueue(c.id));
+        el.appendChild(row);
+    });
+}
+
+function startEditCampaign(camp) {
+    editingCampaignId = camp.id;
+    document.getElementById('campTitle').value = camp.title || '';
+    document.getElementById('campText').value = camp.text || '';
+    document.getElementById('campMedia').value = camp.media_filename || '';
+    document.getElementById('campChatIds').value = (camp.chat_ids || []).join(', ');
+    document.getElementById('campAssignments').value = formatAssignmentsText(camp.assignments);
+    document.getElementById('campSubmitBtn').textContent = 'Сохранить изменения';
+    document.getElementById('campaignCancelEdit').hidden = false;
+    document.getElementById('campTitle').focus();
+}
+
+function resetCampaignForm() {
+    editingCampaignId = null;
+    document.getElementById('campaignForm').reset();
+    document.getElementById('campSubmitBtn').textContent = 'Создать кампанию';
+    document.getElementById('campaignCancelEdit').hidden = true;
+}
+
+async function submitCampaignForm(event) {
+    event.preventDefault();
+    const title = document.getElementById('campTitle').value.trim();
+    const text = document.getElementById('campText').value;
+    const mediaRaw = document.getElementById('campMedia').value.trim();
+    const chatIdsRaw = document.getElementById('campChatIds').value;
+    const assignmentsRaw = document.getElementById('campAssignments').value;
+    let assignments;
+    try {
+        assignments = parseAssignmentsText(assignmentsRaw);
+    } catch (e) {
+        showAlert('danger', e.message);
+        return;
+    }
+    const chat_ids = chatIdsRaw.split(',').map(s => s.trim()).filter(Boolean);
+    const payload = {
+        title,
+        text,
+        chat_ids,
+        assignments,
+        media_filename: mediaRaw || null,
+    };
+    const btn = document.getElementById('campSubmitBtn');
+    setButtonLoading(btn, true);
+    try {
+        if (editingCampaignId) {
+            const res = await callApi(`pipeline/campaigns/${encodeURIComponent(editingCampaignId)}`, 'PATCH', payload);
+            const st = res.campaign?.status;
+            showAlert(st === 'needs_reapproval' ? 'warning' : 'success',
+                st === 'needs_reapproval' ? 'Кампания обновлена и переведена на повторное утверждение.' : 'Кампания обновлена.');
+        } else {
+            await callApi('pipeline/campaigns', 'POST', payload);
+            showAlert('success', 'Кампания создана (черновик).');
+        }
+        resetCampaignForm();
+        loadPipeline();
+    } catch (e) {
+        showAlert('danger', e.message);
+    } finally {
+        setButtonLoading(btn, false);
+    }
+}
+
+async function approveCampaign(id) {
+    if (!confirm('Утвердить кампанию? Будет зафиксирован отпечаток текста, медиа, чатов и отправителей.')) return;
+    try {
+        await callApi(`pipeline/campaigns/${encodeURIComponent(id)}/approve`, 'POST', {});
+        showAlert('success', 'Кампания утверждена.');
+        loadPipeline();
+    } catch (e) {
+        showAlert('danger', e.message);
+    }
+}
+
+async function buildCampaignQueue(id) {
+    ensureQueueSlotValue();
+    const slot = document.getElementById('queueSlot').value.trim() || todaySlot();
+    try {
+        const res = await callApi('pipeline/queue/build', 'POST', { campaign_id: id, slot });
+        showAlert('success', `Поставлено заданий в очередь: ${(res.tasks || []).length} (слот: ${slot}).`);
+        loadPipeline();
+    } catch (e) {
+        showAlert('danger', e.message);
+    }
+}
+
+async function decideCandidate(id, decision) {
+    let note = '';
+    if (decision === 'rejected' || decision === 'needs_review') {
+        const entered = prompt('Комментарий к решению (необязательно):', '');
+        if (entered === null) return;
+        note = entered;
+    }
+    try {
+        await callApi(`pipeline/candidates/${encodeURIComponent(id)}/decision`, 'POST', { decision, note });
+        showAlert('success', `Статус кандидата изменён: ${decision}`);
+        loadPipeline();
+    } catch (e) {
+        showAlert('danger', e.message);
+    }
+}
+
+async function submitRegistryAccount(event) {
+    event.preventDefault();
+    const session_name = document.getElementById('regSession').value.trim();
+    const owner_name = document.getElementById('regOwner').value.trim();
+    const owner_consent = document.getElementById('regConsent').checked;
+    const is_active = document.getElementById('regActive').checked;
+    try {
+        await callApi('pipeline/registry/accounts', 'POST', { session_name, owner_name, owner_consent, is_active });
+        showAlert('success', `Аккаунт ${session_name} сохранён в реестре.`);
+        event.target.reset();
+        document.getElementById('regActive').checked = true;
+        loadPipeline();
+    } catch (e) {
+        showAlert('danger', e.message);
+    }
+}
+
+async function toggleAccountConsent(acc) {
+    try {
+        await callApi('pipeline/registry/accounts', 'POST', {
+            session_name: acc.session_name,
+            owner_consent: !acc.owner_consent,
+            is_active: acc.is_active,
+        });
+        showAlert('success', `Согласие для ${acc.session_name}: ${!acc.owner_consent ? 'выдано' : 'отозвано'}.`);
+        loadPipeline();
+    } catch (e) {
+        showAlert('danger', e.message);
+    }
+}
+
+async function submitPermission(event) {
+    event.preventDefault();
+    const payload = {
+        chat_id: document.getElementById('permChatId').value.trim(),
+        account_session: document.getElementById('permSession').value.trim(),
+        topic: document.getElementById('permTopic').value.trim(),
+        frequency_per_day: document.getElementById('permFreq').valueAsNumber,
+        admin_confirmation: document.getElementById('permConfirm').value.trim(),
+    };
+    try {
+        await callApi('pipeline/permissions', 'POST', payload);
+        showAlert('success', 'Разрешение сохранено.');
+        event.target.reset();
+        document.getElementById('permFreq').value = 1;
+        loadPipeline();
+    } catch (e) {
+        showAlert('danger', e.message);
+    }
+}
+
+async function revokePermission(id) {
+    if (!confirm('Отозвать это разрешение?')) return;
+    try {
+        await callApi(`pipeline/permissions/${encodeURIComponent(id)}/revoke`, 'POST', {});
+        showAlert('warning', 'Разрешение отозвано.');
+        loadPipeline();
+    } catch (e) {
+        showAlert('danger', e.message);
+    }
+}
+
+async function submitPauseForm(event) {
+    event.preventDefault();
+    const kind = document.getElementById('pauseKind').value;
+    const key = document.getElementById('pauseKey').value.trim();
+    const seconds = document.getElementById('pauseSeconds').valueAsNumber;
+    try {
+        await callApi('pipeline/pause', 'POST', { kind, key, seconds });
+        showAlert('warning', `Пауза поставлена: ${kind}/${key} на ${seconds} с.`);
+        loadPipeline();
+        loadAccounts();
+    } catch (e) {
+        showAlert('danger', e.message);
+    }
+}
+
+async function clearPause(kind, key) {
+    try {
+        await callApi(`pipeline/pause/${encodeURIComponent(kind)}/${encodeURIComponent(key)}`, 'DELETE');
+        showAlert('success', `Пауза снята: ${kind}/${key}`);
+        loadPipeline();
+        loadAccounts();
+    } catch (e) {
+        showAlert('danger', e.message);
+    }
+}
+
 async function loadPipeline(btn) {
     if (btn) setButtonLoading(btn, true);
+    ensureQueueSlotValue();
     try {
-        const [cands, reg, queue, results] = await Promise.all([
+        const [cands, reg, camps, pausesData, queue, results] = await Promise.all([
             callApi('pipeline/candidates', 'GET'),
             callApi('pipeline/registry', 'GET'),
+            callApi('pipeline/campaigns', 'GET'),
+            callApi('pipeline/pauses', 'GET'),
             callApi('pipeline/queue', 'GET'),
             callApi('pipeline/results?limit=30', 'GET'),
         ]);
-        document.getElementById('pipelineCandidates').innerHTML = (cands.candidates || []).map(c =>
-            `<div><b>${esc(c.title || c.chat_id)}</b> [${esc(c.status)}] источник: ${esc(c.source)} | проверено: ${esc(new Date((c.checked_at||0)*1000).toLocaleString())} | ${esc(c.relevance_basis || '')}</div>`
-        ).join('') || '(пусто)';
-        document.getElementById('pipelineRegistry').innerHTML =
-            (reg.accounts || []).map(a =>
-                `<div>аккаунт <b>${esc(a.session_name)}</b>: согласие=${esc(a.owner_consent ? 'да' : 'НЕТ')}, активен=${esc(a.is_active ? 'да' : 'НЕТ')}</div>`
-            ).join('') +
-            (reg.permissions || []).map(p =>
-                `<div>разрешение: чат ${esc(p.chat_id)} → ${esc(p.account_session)}, частота ${esc(p.frequency_per_day)}/сут, статус ${esc(p.status)}</div>`
-            ).join('') || '(пусто)';
+
+        // HALT indicator
+        const haltBadge = document.getElementById('pipelineHaltBadge');
+        const haltReason = document.getElementById('pipelineHaltReason');
+        if (pausesData.halted) {
+            haltBadge.textContent = 'HALT АКТИВЕН';
+            haltBadge.className = 'badge badge-inactive';
+            haltReason.textContent = pausesData.halt_reason ? `Причина: ${pausesData.halt_reason}` : 'Все отправки заблокированы.';
+            haltReason.classList.remove('hidden');
+        } else {
+            haltBadge.textContent = 'HALT снят';
+            haltBadge.className = 'badge badge-active';
+            haltReason.classList.add('hidden');
+        }
+
+        // Campaigns
+        renderCampaigns(camps.campaigns || []);
+
+        // Candidates
+        const candsEl = document.getElementById('pipelineCandidates');
+        candsEl.innerHTML = '';
+        const candList = cands.candidates || [];
+        if (!candList.length) {
+            candsEl.textContent = '(пусто)';
+        } else {
+            candList.forEach(c => {
+                const row = document.createElement('div');
+                const badgeCls = c.status === 'approved' ? 'badge-active' : c.status === 'rejected' ? 'badge-inactive' : c.status === 'needs_review' ? 'badge-cooldown' : '';
+                row.innerHTML = `
+                    <div><b>${esc(c.title || c.chat_id)}</b> <span class="badge ${badgeCls}">${esc(c.status)}</span></div>
+                    <div class="item-meta">ID: ${esc(c.chat_id)}${c.username ? ' | @' + esc(c.username) : ''} | источник: ${esc(c.source)} | проверено: ${esc(new Date((c.checked_at||0)*1000).toLocaleString())}</div>
+                    <div class="item-meta">${esc(c.relevance_basis || '')}${c.review_note ? ' | заметка: ' + esc(c.review_note) : ''}</div>
+                    <div class="item-actions">
+                        ${c.status !== 'approved' ? '<button type="button" class="btn btn-primary" data-dec="approved">Одобрить</button>' : ''}
+                        ${c.status !== 'needs_review' ? '<button type="button" class="btn btn-warning" data-dec="needs_review">На проверку</button>' : ''}
+                        ${c.status !== 'rejected' ? '<button type="button" class="btn btn-danger" data-dec="rejected">Отклонить</button>' : ''}
+                    </div>
+                `;
+                row.querySelectorAll('[data-dec]').forEach(b => {
+                    b.addEventListener('click', () => decideCandidate(c.id, b.dataset.dec));
+                });
+                candsEl.appendChild(row);
+            });
+        }
+
+        // Registry & permissions
+        const regEl = document.getElementById('pipelineRegistry');
+        regEl.innerHTML = '';
+        const regAccounts = reg.accounts || [];
+        const regPerms = reg.permissions || [];
+        if (!regAccounts.length && !regPerms.length) {
+            regEl.textContent = '(пусто)';
+        } else {
+            regAccounts.forEach(a => {
+                const row = document.createElement('div');
+                row.innerHTML = `
+                    <div>аккаунт <b>${esc(a.session_name)}</b> <span class="badge ${a.owner_consent ? 'badge-active' : 'badge-inactive'}">согласие: ${a.owner_consent ? 'да' : 'НЕТ'}</span> <span class="badge ${a.is_active ? 'badge-active' : 'badge-inactive'}">${a.is_active ? 'активен' : 'выкл'}</span></div>
+                    <div class="item-meta">владелец: ${esc(a.owner_name || '—')} | SpamBot: ${esc(a.spambot_status || 'unchecked')}</div>
+                    <div class="item-actions"><button type="button" class="btn btn-secondary" data-consent>${a.owner_consent ? 'Отозвать согласие' : 'Выдать согласие'}</button></div>
+                `;
+                row.querySelector('[data-consent]').addEventListener('click', () => toggleAccountConsent(a));
+                regEl.appendChild(row);
+            });
+            regPerms.forEach(p => {
+                const row = document.createElement('div');
+                row.innerHTML = `
+                    <div>разрешение: чат <b>${esc(p.chat_id)}</b> → <code>${esc(p.account_session)}</code> <span class="badge ${p.status === 'active' ? 'badge-active' : 'badge-inactive'}">${esc(p.status)}</span></div>
+                    <div class="item-meta">частота: ${esc(p.frequency_per_day)}/сут | тема: ${esc(p.topic || '—')} | «Я не бот»: ${esc(p.human_check_status || 'not_required')}</div>
+                    ${p.status === 'active' ? '<div class="item-actions"><button type="button" class="btn btn-danger" data-revoke>Отозвать</button></div>' : ''}
+                `;
+                row.querySelector('[data-revoke]')?.addEventListener('click', () => revokePermission(p.id));
+                regEl.appendChild(row);
+            });
+        }
+
+        // Pauses
+        const pausesEl = document.getElementById('pipelinePauses');
+        pausesEl.innerHTML = '';
+        const pauseList = pausesData.pauses || [];
+        if (!pauseList.length) {
+            pausesEl.textContent = '(активных пауз нет)';
+        } else {
+            pauseList.forEach(p => {
+                const row = document.createElement('div');
+                row.innerHTML = `
+                    <div><b>${esc(p.kind)}</b>: <code>${esc(p.key)}</code> <span class="badge badge-cooldown">${esc(p.remaining_seconds)} с</span></div>
+                    <div class="item-actions"><button type="button" class="btn btn-secondary" data-unpause>Снять паузу</button></div>
+                `;
+                row.querySelector('[data-unpause]').addEventListener('click', () => clearPause(p.kind, p.key));
+                pausesEl.appendChild(row);
+            });
+        }
+
+        // Queue
         document.getElementById('pipelineQueue').innerHTML = (queue.tasks || []).map(t =>
-            `<div>${esc(t.id)}: чат ${esc(t.chat_id)} ← ${esc(t.account_session)} [${esc(t.status)}] ${esc(t.block_reason || t.last_error || '')}</div>`
+            `<div><b>${esc(t.id)}</b>: чат ${esc(t.chat_id)} ← ${esc(t.account_session)} <span class="badge">${esc(t.status)}</span> ${esc(t.block_reason || t.last_error || '')}</div>`
         ).join('') || '(пусто)';
+
+        // Results
         document.getElementById('pipelineResults').innerHTML = (results.events || []).slice().reverse().map(e =>
             `<div>${esc(new Date(e.ts*1000).toLocaleString())} — <b>${esc(e.event)}</b> ${esc(e.reason || '')} ${esc(e.chat_id || '')}</div>`
         ).join('') || '(пусто)';

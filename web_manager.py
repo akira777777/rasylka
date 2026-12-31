@@ -28,11 +28,162 @@ logger = logging.getLogger("web_manager")
 app = Flask(__name__)
 _config_write_lock = threading.Lock()
 _master_action_lock = threading.Lock()
+_pending_logins_lock = threading.Lock()
+_pending_logins: dict[str, dict] = {}
+_PENDING_LOGIN_TTL_SECONDS = 600
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # Глобальное состояние веб-менеджера
 _broadcast_thread = None
 _broadcast_loop = None
 _broadcast_stop_event = None
+
+
+def check_auth_config(host: str = "127.0.0.1") -> None:
+    """Проверяет WEB_ADMIN_TOKEN: предупреждает на localhost и отказывает на внешнем интерфейсе."""
+    token = os.getenv("WEB_ADMIN_TOKEN", "").strip()
+    if token:
+        return
+    normalized_host = (host or "127.0.0.1").strip().lower()
+    if normalized_host not in _LOOPBACK_HOSTS:
+        msg = (
+            f"Отказ запуска: WEB_ADMIN_TOKEN не задан, но WEB_HOST={host!r} != 127.0.0.1. "
+            "Задайте WEB_ADMIN_TOKEN в окружении или привяжите сервер к 127.0.0.1."
+        )
+        logger.critical(msg)
+        raise RuntimeError(msg)
+    logger.warning(
+        "WEB_ADMIN_TOKEN не задан — API веб-панели открыто без авторизации (только localhost)."
+    )
+
+
+def _parse_int(value, field: str, *, min_value: int | None = None, max_value: int | None = None) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"Параметр {field} должен быть целым числом.")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        parsed = int(value.strip())
+    else:
+        raise ValueError(f"Параметр {field} должен быть целым числом.")
+    if min_value is not None and parsed < min_value:
+        raise ValueError(f"Параметр {field} должен быть не меньше {min_value}.")
+    if max_value is not None and parsed > max_value:
+        raise ValueError(f"Параметр {field} должен быть не больше {max_value}.")
+    return parsed
+
+
+def _parse_finite_float(value, field: str, *, min_value: float | None = None, strict_min: bool = False) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"Параметр {field} должен быть числом.")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Параметр {field} должен быть числом.") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"Параметр {field} должен быть конечным числом.")
+    if min_value is not None:
+        if (strict_min and parsed <= min_value) or (not strict_min and parsed < min_value):
+            op = "больше" if strict_min else "не меньше"
+            raise ValueError(f"Параметр {field} должен быть {op} {min_value}.")
+    return parsed
+
+
+def _parse_chat_ids_list(raw_ids) -> list[int]:
+    if isinstance(raw_ids, str):
+        raw_ids = [item.strip() for item in raw_ids.split(",") if item.strip()]
+    if not isinstance(raw_ids, list):
+        raise ValueError("chat_ids должен быть списком целых чисел.")
+    parsed: list[int] = []
+    for item in raw_ids:
+        parsed.append(_parse_int(item, "chat_ids"))
+    return parsed
+
+
+def _validate_media_path(raw_path) -> Path:
+    text = "./content/" if raw_path is None else raw_path
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("media_path должен быть непустой строкой.")
+    root = Path.cwd().resolve()
+    raw = Path(text.strip())
+    if ".." in raw.parts:
+        raise ValueError("Недопустимый media_path: переход вверх (..) запрещён.")
+    resolved = (root / raw).resolve() if not raw.is_absolute() else raw.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ValueError("media_path должен находиться внутри каталога проекта.")
+    if not resolved.is_dir():
+        raise ValueError(f"Каталог media_path не найден: {text.strip()}")
+    return resolved
+
+
+def _validate_media_filename(media_filename, base_dir: Path | None = None) -> str | None:
+    if media_filename is None:
+        return None
+    if not isinstance(media_filename, str):
+        raise ValueError("media_filename должен быть строкой.")
+    name = media_filename.strip()
+    if not name:
+        return None
+    if name != Path(name).name or "/" in name or "\\" in name or ".." in Path(name).parts:
+        raise ValueError("Недопустимый media_filename: запрещены пути и '..'.")
+    content_dir = (Path("content") if base_dir is None else base_dir).resolve()
+    candidate = (content_dir / name).resolve()
+    if candidate.parent != content_dir:
+        raise ValueError("media_filename должен находиться внутри каталога content/.")
+    if not candidate.is_file():
+        raise ValueError(f"Файл {name} не найден в каталоге content/.")
+    return name
+
+
+def _enrich_accounts_with_cooldowns(accounts_stats: list[dict]) -> list[dict]:
+    """Добавляет cooldown_remaining (секунды) из orchestrator и PipelineStore."""
+    now = time.time()
+    orch_cooldowns = getattr(orchestrator, "account_cooldowns", None) or {}
+    store = None
+    try:
+        from store import PipelineStore
+        store = PipelineStore()
+    except Exception:
+        store = None
+
+    enriched: list[dict] = []
+    for item in accounts_stats:
+        row = dict(item)
+        session = row.get("session", "")
+        remaining = 0.0
+        if session:
+            try:
+                orch_until = float(orch_cooldowns.get(session, 0) or 0)
+                remaining = max(remaining, orch_until - now)
+            except (TypeError, ValueError):
+                pass
+            if store is not None:
+                try:
+                    store_until = float(store.get_pause("account", session) or 0)
+                    remaining = max(remaining, store_until - now)
+                except Exception:
+                    pass
+        row["cooldown_remaining"] = int(math.ceil(remaining)) if remaining > 0 else 0
+        enriched.append(row)
+    return enriched
+
+
+def _consented_active_sessions() -> tuple[set[str], list[str]]:
+    """Возвращает (допущенные по owner_consent активные сессии, пропущенные активные сессии)."""
+    from store import PipelineStore
+    store = PipelineStore()
+    registry = {a.session_name: a for a in store.list_accounts()}
+    allowed: set[str] = set()
+    skipped: list[str] = []
+    for acc in account_pool.accounts:
+        if not getattr(acc, "is_active", False):
+            continue
+        rec = registry.get(acc.session_name)
+        if rec is not None and rec.owner_consent and rec.is_active:
+            allowed.add(acc.session_name)
+        else:
+            skipped.append(acc.session_name)
+    return allowed, skipped
 
 
 def _sessions_dir() -> Path:
@@ -89,6 +240,10 @@ def _init_account_pool():
 
 
 _init_account_pool()
+if not os.getenv("WEB_ADMIN_TOKEN", "").strip():
+    logger.warning(
+        "WEB_ADMIN_TOKEN не задан — API веб-панели открыто без авторизации (установите WEB_ADMIN_TOKEN)."
+    )
 
 
 def require_auth(f):
@@ -223,8 +378,8 @@ def get_bot_status():
     if _broadcast_thread is not None and _broadcast_thread.is_alive():
         is_running = True
 
-    # 3. Статистика аккаунтов (Telethon sessions)
-    accounts_stats = account_pool.get_stats()
+    # 3. Статистика аккаунтов (Telethon sessions) + остаток паузы
+    accounts_stats = _enrich_accounts_with_cooldowns(account_pool.get_stats())
     active_accounts = [a for a in accounts_stats if a.get("is_active")]
     master_account = next((a for a in accounts_stats if a.get("is_master")), None)
 
@@ -272,7 +427,7 @@ def get_config():
 def trigger_broadcast():
     """
     Ручной запуск рассылки.
-    Настоящий запуск выполняется через main.py; здесь只是 ставим флаг/записываем запрос.
+    Настоящий запуск выполняется через main.py; здесь просто ставим флаг/записываем запрос.
     """
     try:
         config = load_config()
@@ -377,12 +532,30 @@ def start_broadcast():
         }), 403
 
     config = load_config()
-    message = data.get("message", "")
-    media_path = data.get("media_path", "./content/")
-    media_filename = data.get("media_filename", None)
-    interval_hours = float(data.get("interval_hours", config.get("interval_hours", 4)))
+    raw_message = data.get("message")
+    message = config.get("main_message", "") if raw_message is None else raw_message
+    if not isinstance(message, str):
+        return jsonify({"error": "message должен быть строкой."}), 400
+    try:
+        interval_hours = _parse_finite_float(
+            data.get("interval_hours", config.get("interval_hours", 4)),
+            "interval_hours",
+            min_value=0.0,
+            strict_min=True,
+        )
+        pause_between_messages = _parse_finite_float(
+            data.get("pause_between_messages", config.get("pause_between_messages", 60.0)),
+            "pause_between_messages",
+            min_value=0.0,
+            strict_min=False,
+        )
+        media_path_obj = _validate_media_path(data.get("media_path"))
+        raw_media_filename = data.get("media_filename") if "media_filename" in data else config.get("media_filename")
+        media_filename = _validate_media_filename(raw_media_filename, base_dir=media_path_obj)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    media_path = str(media_path_obj)
     stealth_mode = bool(data.get("stealth_mode", config.get("stealth_mode", True)))
-    pause_between_messages = float(data.get("pause_between_messages", config.get("pause_between_messages", 60.0)))
 
     chat_ids = config.get("chat_ids", [])
     if not chat_ids:
@@ -422,11 +595,31 @@ def stop_broadcast():
 @app.route("/api/accounts", methods=["GET"])
 @require_auth
 def get_accounts():
-    """Возвращает статистику по всем аккаунтам в пуле."""
+    """Возвращает статистику по всем аккаунтам в пуле (с остатком паузы)."""
     try:
-        return jsonify({"accounts": account_pool.get_stats()}), 200
+        return jsonify({"accounts": _enrich_accounts_with_cooldowns(account_pool.get_stats())}), 200
     except Exception as e:
         logger.exception("Ошибка получения аккаунтов")
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/accounts/remove", methods=["POST"])
+@require_auth
+def remove_account():
+    """Удаляет аккаунт из пула (не удаляя .session файл с диска)."""
+    data = request.get_json(silent=True) or {}
+    session_name = (data.get("session_name") or "").strip()
+    if not session_name:
+        return jsonify({"error": "Не указан session_name"}), 400
+    try:
+        removed = account_pool.remove_account(session_name)
+        if not removed:
+            return jsonify({"error": f"Аккаунт {session_name} не найден в пуле"}), 404
+        if orchestrator is not None and hasattr(orchestrator, "clear_cooldown"):
+            orchestrator.clear_cooldown(session_name)
+        return jsonify({"message": f"Аккаунт {session_name} удалён из пула."}), 200
+    except Exception as e:
+        logger.exception("Ошибка удаления аккаунта из пула")
         return jsonify({"error": str(e)}), 500
 
 
@@ -459,7 +652,10 @@ def reset_accounts():
 def get_logs():
     """Возвращает последние строки из лог-файла."""
     try:
-        lines = int(request.args.get("lines", 50))
+        lines = _parse_int(request.args.get("lines", "50"), "lines", min_value=1, max_value=1000)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    try:
         log_file = "broadcast_bot.log"
         if not os.path.exists(log_file):
             return jsonify({"logs": []}), 200
@@ -485,11 +681,30 @@ def orchestrator_stats():
 @app.route("/api/discover/serbian", methods=["POST"])
 @require_auth
 def discover_serbian_chats():
-    """Запуск поиска сербских чатов (Белград / Нови-Сад) и добавление в config.json.
-    Опционально заставляет все аккаунты вступить в найденные чаты (join_accounts=true)."""
+    """Запуск поиска сербских чатов (Белград / Нови-Сад) и сохранение кандидатов в data/candidates.json.
+    Опционально присоединяет аккаунты с owner_consent к найденным чатам (join_accounts=true)."""
+    from guards import check_global
+    from store import PipelineStore
+
+    guard = check_global(PipelineStore())
+    if not guard.ok:
+        return jsonify({"error": f"Поиск заблокирован: {guard.reason}"}), 403
+
     data = request.get_json(silent=True) or {}
-    limit_per_keyword = int(data.get("limit_per_keyword", 8))
+    try:
+        limit_per_keyword = _parse_int(data.get("limit_per_keyword", 8), "limit_per_keyword", min_value=1, max_value=50)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     join_accounts = bool(data.get("join_accounts", False))
+
+    allowed_sessions: set[str] | None = None
+    skipped_sessions: list[str] = []
+    if join_accounts:
+        allowed_sessions, skipped_sessions = _consented_active_sessions()
+        if not allowed_sessions:
+            return jsonify({
+                "error": "Вступление заблокировано: нет активных аккаунтов с согласием владельца (owner_consent)."
+            }), 403
 
     async def run():
         from serbian_discovery import SerbianDiscovery
@@ -497,57 +712,78 @@ def discover_serbian_chats():
         try:
             await discovery.connect()
             chats = await discovery.discover_all(limit_per_keyword=limit_per_keyword)
-            added = await discovery.save_to_config(chats)
+            added = await discovery.save_as_candidates(chats)
             join_results = {}
             if join_accounts and chats:
-                join_results = await discovery.join_all_accounts_to_chats(chats)
+                join_results = await discovery.join_all_accounts_to_chats(
+                    chats, allowed_sessions=allowed_sessions
+                )
             return chats, added, join_results
         finally:
             await discovery.disconnect()
 
+    loop = asyncio.new_event_loop()
     try:
-        loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         chats, added, join_results = loop.run_until_complete(run())
-        loop.close()
         return jsonify({
             "message": (f"Поиск завершён. Найдено {len(chats)}, новых кандидатов: {added}. "
-                        "Кандидаты не получают сообщений без утверждённой кампании."),
+                        "Кандидаты сохранены в data/candidates.json и не получают сообщений без утверждённой кампании."),
             "found": len(chats),
             "added": added,
             "joined": join_results,
+            "skipped_without_consent": skipped_sessions,
             "chats": chats[:50],
         }), 200
     except Exception as e:
         logger.exception("Ошибка поиска сербских чатов")
         return jsonify({"error": str(e)}), 500
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
 
 
 @app.route("/api/accounts/join_chats", methods=["POST"])
 @require_auth
 def accounts_join_chats():
-    """Заставляет все активные аккаунты вступить в указанные чаты (по username или ID)."""
+    """Заставляет активные аккаунты с owner_consent вступить в указанные чаты (по username или ID)."""
+    from guards import check_global
+    from store import PipelineStore
+
+    guard = check_global(PipelineStore())
+    if not guard.ok:
+        return jsonify({"error": f"Вступление заблокировано: {guard.reason}"}), 403
+
     data = request.get_json(silent=True) or {}
     chat_identifiers = data.get("chat_ids", [])
-    if not chat_identifiers:
+    if not isinstance(chat_identifiers, list) or not chat_identifiers:
         return jsonify({"error": "Не указаны chat_ids"}), 400
+
+    allowed_sessions, skipped_sessions = _consented_active_sessions()
+    if not allowed_sessions:
+        return jsonify({
+            "error": "Вступление заблокировано: нет активных аккаунтов с согласием владельца (owner_consent)."
+        }), 403
 
     async def run():
         from account_manager import account_pool
-        return await account_pool.join_all_chats(chat_identifiers)
+        return await account_pool.join_all_chats(chat_identifiers, allowed_sessions=allowed_sessions)
 
+    loop = asyncio.new_event_loop()
     try:
-        loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         results = loop.run_until_complete(run())
-        loop.close()
         return jsonify({
             "message": f"Обработано {len(results)} попыток вступления.",
             "results": results,
+            "skipped_without_consent": skipped_sessions,
         }), 200
     except Exception as e:
         logger.exception("Ошибка вступления аккаунтов в чаты")
         return jsonify({"error": str(e)}), 500
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
 
 
 # ------------------------------------------------------------------
@@ -726,7 +962,7 @@ def delete_session():
     # Проверяем, не в пуле ли
     for acc in account_pool.accounts:
         if acc.session_name == session_name:
-            return jsonify({"error": f"Сначала удалите сессию {session_name} из пула (POST /api/accounts/reset с session_name)"}), 400
+            return jsonify({"error": f"Сначала удалите сессию {session_name} из пула (POST /api/accounts/remove с session_name)"}), 400
 
     try:
         resolved.unlink()
@@ -737,51 +973,201 @@ def delete_session():
         return jsonify({"error": str(e)}), 500
 
 
+def _cleanup_expired_pending_logins() -> None:
+    now = time.time()
+    expired = [k for k, v in _pending_logins.items() if now - v.get("created_at", 0) > _PENDING_LOGIN_TTL_SECONDS]
+    for k in expired:
+        _pending_logins.pop(k, None)
+
+
+def _validate_new_session_name(raw_name: str) -> Path:
+    name = (raw_name or "").strip()
+    if not name:
+        raise ValueError("Не указано имя сессии")
+    if not name.replace("-", "").replace("_", "").isalnum():
+        raise ValueError("Имя сессии: только буквы, цифры, _ и -")
+    return _resolve_session_file(name)
+
+
+def _get_telethon_creds() -> tuple[int, str]:
+    raw_id = (os.getenv("TELETHON_API_ID") or os.getenv("API_ID") or "").strip()
+    api_hash = (os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH") or "").strip()
+    if not raw_id or not api_hash:
+        raise ValueError("TELETHON_API_ID / TELETHON_API_HASH не заданы в окружении")
+    try:
+        api_id = int(raw_id)
+    except ValueError as exc:
+        raise ValueError("TELETHON_API_ID должен быть целым числом") from exc
+    return api_id, api_hash
+
+
 @app.route("/api/sessions/create", methods=["POST"])
 @require_auth
 def create_session():
-    """
-    Создаёт новую .session через Telethon.
-    ВНИМАНИЕ: Это запускает интерактивный процесс авторизации в консоли сервера!
-    Пользователь должен ввести номер телефона и код в терминале, где запущен web_manager.py.
+    """Шаг 1 пошаговой авторизации Telethon: запрос кода подтверждения.
+
+    Без поля phone возвращает инструкцию использовать пошаговый flow или CLI scripts/login.py.
     """
     data = request.get_json(silent=True) or {}
-    name = data.get("name", "").strip()
-    if not name:
-        return jsonify({"error": "Не указано имя сессии"}), 400
-    if not name.replace("-", "").replace("_", "").isalnum():
-        return jsonify({"error": "Имя сессии: только буквы, цифры, _ и -"}), 400
-
+    name = (data.get("name") or "").strip()
+    phone = (data.get("phone") or "").strip()
     try:
-        resolved = _resolve_session_file(name)
+        resolved = _validate_new_session_name(name)
+        if not phone:
+            return jsonify({
+                "error": (
+                    "Укажите номер телефона (phone) для пошагового входа через панель "
+                    f"или запустите в терминале: python scripts/login.py {name} <phone>"
+                )
+            }), 400
+        if not re.fullmatch(r"\+?[0-9]{7,15}", phone.replace(" ", "").replace("-", "")):
+            return jsonify({"error": "Некорректный формат номера телефона (например, +381601234567)."}), 400
+        phone = phone.replace(" ", "").replace("-", "")
+        if resolved.exists():
+            return jsonify({"error": f"Файл {resolved.name} уже существует"}), 400
+        api_id, api_hash = _get_telethon_creds()
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-    if resolved.exists():
-        return jsonify({"error": f"Файл {resolved.name} уже существует"}), 400
 
-    api_id = os.getenv("TELETHON_API_ID") or os.getenv("API_ID")
-    api_hash = os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH")
-    if not api_id or not api_hash:
-        return jsonify({"error": "TELETHON_API_ID / TELETHON_API_HASH не заданы в окружении"}), 400
-
-    # Telethon session path is without .session suffix
     session_path = str(resolved.with_suffix(""))
 
-    # Запускаем создание сессии в фоне (неблокирующе)
-    def _create():
+    async def _send_code():
+        from telethon import TelegramClient
+        client = TelegramClient(session_path, api_id, api_hash)
         try:
-            from telethon import TelegramClient
-            import asyncio
-            client = TelegramClient(session_path, int(api_id), api_hash)
-            asyncio.run(client.start())
-            logger.info(f"Создана новая сессия: {resolved.name}")
-        except Exception as e:
-            logger.exception(f"Ошибка создания сессии {name}: {e}")
+            await client.connect()
+            sent = await client.send_code_request(phone)
+            return sent.phone_code_hash
+        finally:
+            await client.disconnect()
 
-    thread = threading.Thread(target=_create, daemon=True)
-    thread.start()
+    try:
+        phone_code_hash = asyncio.run(_send_code())
+    except Exception as e:
+        logger.exception("Ошибка запроса кода для сессии %s", name)
+        return jsonify({"error": f"Не удалось отправить код: {e}"}), 500
 
-    return jsonify({"message": f"Создание сессии {name} запущено. Введите номер телефона и код в консоли сервера."}), 200
+    with _pending_logins_lock:
+        _cleanup_expired_pending_logins()
+        _pending_logins[name] = {
+            "phone": phone,
+            "phone_code_hash": phone_code_hash,
+            "session_path": session_path,
+            "created_at": time.time(),
+            "code_verified": False,
+        }
+
+    return jsonify({
+        "ok": True,
+        "step": "verify_code",
+        "name": name,
+        "message": f"Код подтверждения отправлен на {phone}. Введите код (и пароль 2FA, если включён).",
+    }), 200
+
+
+@app.route("/api/sessions/login/verify", methods=["POST"])
+@require_auth
+def verify_session_login():
+    """Шаг 2 пошаговой авторизации Telethon: подтверждение кода и (при необходимости) 2FA."""
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or "").strip()
+    code = (data.get("code") or "").strip()
+    password = data.get("password") or ""
+    if not name:
+        return jsonify({"error": "Не указано имя сессии"}), 400
+
+    with _pending_logins_lock:
+        _cleanup_expired_pending_logins()
+        pending = _pending_logins.get(name)
+        if not pending:
+            return jsonify({"error": "Сеанс входа не найден или истёк. Запросите код заново."}), 404
+        pending = dict(pending)
+
+    if not code and not (pending.get("code_verified") and password):
+        return jsonify({"error": "Введите код подтверждения из Telegram."}), 400
+
+    try:
+        api_id, api_hash = _get_telethon_creds()
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    async def _finish_login():
+        from telethon import TelegramClient
+        from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError
+        client = TelegramClient(pending["session_path"], api_id, api_hash)
+        try:
+            await client.connect()
+            if not pending.get("code_verified"):
+                try:
+                    await client.sign_in(
+                        phone=pending["phone"],
+                        code=code,
+                        phone_code_hash=pending["phone_code_hash"],
+                    )
+                except SessionPasswordNeededError:
+                    if not password:
+                        return {"needs_password": True}
+                    await client.sign_in(password=password)
+                except PhoneCodeInvalidError as exc:
+                    raise ValueError("Неверный код подтверждения.") from exc
+                except PhoneCodeExpiredError as exc:
+                    raise ValueError("Код подтверждения истёк. Запросите новый код.") from exc
+            else:
+                await client.sign_in(password=password)
+            me = await client.get_me()
+            return {
+                "needs_password": False,
+                "user_id": getattr(me, "id", None),
+                "username": getattr(me, "username", None) or "",
+            }
+        finally:
+            await client.disconnect()
+
+    try:
+        result = asyncio.run(_finish_login())
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        logger.exception("Ошибка подтверждения входа для сессии %s", name)
+        return jsonify({"error": f"Ошибка авторизации: {e}"}), 500
+
+    if result.get("needs_password"):
+        with _pending_logins_lock:
+            if name in _pending_logins:
+                _pending_logins[name]["code_verified"] = True
+        return jsonify({
+            "ok": False,
+            "needs_password": True,
+            "message": "Требуется пароль двухфакторной аутентификации (2FA).",
+        }), 200
+
+    with _pending_logins_lock:
+        _pending_logins.pop(name, None)
+
+    return jsonify({
+        "ok": True,
+        "message": f"Сессия {name} авторизована (ID: {result.get('user_id')}).",
+        "user_id": result.get("user_id"),
+        "username": result.get("username"),
+    }), 200
+
+
+@app.route("/api/sessions/login/cancel", methods=["POST"])
+@require_auth
+def cancel_session_login():
+    """Отменяет незавершённую пошаговую авторизацию сессии."""
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or "").strip()
+    with _pending_logins_lock:
+        pending = _pending_logins.pop(name, None)
+    if pending:
+        try:
+            session_file = Path(pending["session_path"] + ".session")
+            if session_file.exists():
+                session_file.unlink()
+        except OSError:
+            pass
+    return jsonify({"message": "Вход отменён."}), 200
 
 
 # ----------------------------------------------------------------------
@@ -801,14 +1187,30 @@ def pipeline_campaign_create():
     from domain import Campaign
     from store import PipelineStore
     data = request.get_json(silent=True) or {}
-    title = (data.get("title") or "").strip()
-    text = data.get("text", "")
-    chat_ids = [int(x) for x in data.get("chat_ids", [])]
-    if not title or not chat_ids:
+    title = data.get("title")
+    if not isinstance(title, str) or not title.strip():
         return jsonify({"error": "Нужны title и chat_ids"}), 400
-    camp = Campaign(title=title, text=text,
-                    chat_ids=chat_ids,
-                    assignments={str(k): v for k, v in (data.get("assignments") or {}).items()})
+    title = title.strip()
+    text = data.get("text", "")
+    if not isinstance(text, str):
+        return jsonify({"error": "text должен быть строкой"}), 400
+    try:
+        chat_ids = _parse_chat_ids_list(data.get("chat_ids", []))
+        media_filename = _validate_media_filename(data.get("media_filename"))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if not chat_ids:
+        return jsonify({"error": "Нужны title и chat_ids"}), 400
+    raw_assignments = data.get("assignments") or {}
+    if not isinstance(raw_assignments, dict):
+        return jsonify({"error": "assignments должен быть объектом"}), 400
+    camp = Campaign(
+        title=title,
+        text=text,
+        chat_ids=chat_ids,
+        assignments={str(k): str(v).strip() for k, v in raw_assignments.items() if str(v).strip()},
+        media_filename=media_filename,
+    )
     PipelineStore().save_campaign(camp)
     return jsonify({"campaign": camp.to_dict()}), 200
 
@@ -835,6 +1237,27 @@ def pipeline_campaign_update(campaign_id):
     fields = {k: v for k, v in data.items() if k in allowed}
     if not fields:
         return jsonify({"error": "Нет допустимых полей для изменения"}), 400
+    try:
+        if "title" in fields and (not isinstance(fields["title"], str) or not fields["title"].strip()):
+            raise ValueError("title должен быть непустой строкой")
+        if "title" in fields:
+            fields["title"] = fields["title"].strip()
+        if "text" in fields and not isinstance(fields["text"], str):
+            raise ValueError("text должен быть строкой")
+        if "chat_ids" in fields:
+            fields["chat_ids"] = _parse_chat_ids_list(fields["chat_ids"])
+            if not fields["chat_ids"]:
+                raise ValueError("chat_ids не может быть пустым")
+        if "assignments" in fields:
+            if not isinstance(fields["assignments"], dict):
+                raise ValueError("assignments должен быть объектом")
+            fields["assignments"] = {
+                str(k): str(v).strip() for k, v in fields["assignments"].items() if str(v).strip()
+            }
+        if "media_filename" in fields:
+            fields["media_filename"] = _validate_media_filename(fields["media_filename"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     camp = update_campaign_fields(PipelineStore(), campaign_id, **fields)
     if camp is None:
         return jsonify({"error": "Кампания не найдена"}), 404
@@ -867,15 +1290,30 @@ def pipeline_queue():
     return jsonify({"tasks": [t.to_dict() for t in tasks]}), 200
 
 
+@app.route("/api/pipeline/pauses", methods=["GET"])
+@require_auth
+def pipeline_pauses_list():
+    from store import PipelineStore
+    store = PipelineStore()
+    return jsonify({
+        "pauses": store.list_active_pauses(),
+        "halted": store.is_halted(),
+        "halt_reason": store.get_halt_reason(),
+    }), 200
+
+
 @app.route("/api/pipeline/pause", methods=["POST"])
 @require_auth
 def pipeline_pause():
     from store import PipelineStore
     data = request.get_json(silent=True) or {}
     kind = data.get("kind")
-    key = str(data.get("key", ""))
-    seconds = float(data.get("seconds", 0))
-    if kind not in ("account", "chat", "campaign") or not key or seconds <= 0:
+    key = str(data.get("key", "")).strip()
+    try:
+        seconds = _parse_finite_float(data.get("seconds", 0), "seconds", min_value=0.0, strict_min=True)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if kind not in ("account", "chat", "campaign") or not key:
         return jsonify({"error": "Нужны kind(account|chat|campaign), key и seconds>0"}), 400
     until = PipelineStore().set_pause(kind, key, seconds)
     return jsonify({"pause_until": until}), 200
@@ -914,7 +1352,10 @@ def pipeline_resume():
 @require_auth
 def pipeline_results():
     from store import PipelineStore
-    limit = int(request.args.get("limit", 100))
+    try:
+        limit = _parse_int(request.args.get("limit", "100"), "limit", min_value=1, max_value=5000)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     return jsonify({"events": PipelineStore().list_events(limit=limit)}), 200
 
 
@@ -972,14 +1413,24 @@ def pipeline_registry_add_account():
     session = (data.get("session_name") or "").strip()
     if not session:
         return jsonify({"error": "Не указано session_name"}), 400
+    store = PipelineStore()
+    existing = store.get_account(session)
+    owner_consent = bool(data.get("owner_consent", existing.owner_consent if existing else False))
     rec = AccountRecord(
         session_name=session,
-        owner_name=data.get("owner_name", ""),
-        owner_consent=bool(data.get("owner_consent", False)),
-        consent_at=_time.time() if data.get("owner_consent") else None,
-        is_active=bool(data.get("is_active", True)),
+        owner_name=data.get("owner_name", existing.owner_name if existing else ""),
+        owner_consent=owner_consent,
+        consent_at=(
+            (existing.consent_at if existing and existing.consent_at else _time.time())
+            if owner_consent else None
+        ),
+        is_active=bool(data.get("is_active", existing.is_active if existing else True)),
+        spambot_status=data.get("spambot_status", existing.spambot_status if existing else "unchecked"),
+        spambot_checked_at=existing.spambot_checked_at if existing else None,
+        spambot_note=existing.spambot_note if existing else "",
+        note=data.get("note", existing.note if existing else ""),
     )
-    PipelineStore().upsert_account(rec)
+    store.upsert_account(rec)
     return jsonify({"account": rec.to_dict()}), 200
 
 
@@ -990,19 +1441,24 @@ def pipeline_permission_add():
     from store import PipelineStore
     data = request.get_json(silent=True) or {}
     try:
-        chat_id = int(data.get("chat_id"))
-    except (TypeError, ValueError):
-        return jsonify({"error": "chat_id должен быть целым числом"}), 400
+        chat_id = _parse_int(data.get("chat_id"), "chat_id")
+        frequency_per_day = _parse_int(data.get("frequency_per_day", 1), "frequency_per_day", min_value=1)
+        raw_valid_until = data.get("valid_until")
+        valid_until = None
+        if raw_valid_until not in (None, ""):
+            valid_until = _parse_finite_float(raw_valid_until, "valid_until", min_value=0.0, strict_min=True)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     account = (data.get("account_session") or "").strip()
     if not account:
         return jsonify({"error": "Не указан account_session"}), 400
     perm = Permission(
         chat_id=chat_id,
         account_session=account,
-        topic=data.get("topic", ""),
-        frequency_per_day=int(data.get("frequency_per_day", 1)),
-        admin_confirmation=data.get("admin_confirmation", ""),
-        valid_until=data.get("valid_until"),
+        topic=str(data.get("topic", "")),
+        frequency_per_day=frequency_per_day,
+        admin_confirmation=str(data.get("admin_confirmation", "")),
+        valid_until=valid_until,
     )
     PipelineStore().upsert_permission(perm)
     return jsonify({"permission": perm.to_dict()}), 200
@@ -1022,5 +1478,6 @@ if __name__ == "__main__":
     host = os.getenv("WEB_HOST", "127.0.0.1")
     port = int(os.getenv("WEB_PORT", "8081"))
     debug = os.getenv("WEB_DEBUG", "").strip() == "1"
+    check_auth_config(host)
     print(f"Starting Web Manager on http://{host}:{port} ...")
     app.run(host=host, port=port, debug=debug)

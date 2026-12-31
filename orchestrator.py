@@ -27,7 +27,7 @@ from telethon.tl.functions.messages import AddChatUserRequest
 from telethon.tl.types import InputPeerChannel, InputPeerChat
 
 from account_manager import account_pool, TelegramAccount
-from config_loader import load_config, save_config
+from config_loader import DEFAULT_TIMEZONE, get_current_hour, load_config, save_config
 
 logger = logging.getLogger("orchestrator")
 
@@ -65,8 +65,9 @@ class AccountOrchestrator:
             self.avoid_night = bool(ab.get("avoid_night_sending", True))
             self.stealth_start = int(ab.get("stealth_hours_start", 22))
             self.stealth_end = int(ab.get("stealth_hours_end", 8))
-            self.logger.info("Антибан-конфиг загружен: дневной лимит/аккаунт=%d, ночной режим=%s",
-                        self.daily_limit_per_account, self.avoid_night)
+            self.timezone = str(ab.get("timezone") or DEFAULT_TIMEZONE)
+            self.logger.info("Антибан-конфиг загружен: дневной лимит/аккаунт=%d, ночной режим=%s (%s)",
+                        self.daily_limit_per_account, self.avoid_night, self.timezone)
         except Exception as e:
             self.logger.warning("Не удалось загрузить антибан-конфиг, используются дефолты: %s", e)
             self.daily_limit_per_account = 25
@@ -78,12 +79,13 @@ class AccountOrchestrator:
             self.avoid_night = True
             self.stealth_start = 22
             self.stealth_end = 8
+            self.timezone = DEFAULT_TIMEZONE
 
     def _is_night(self) -> bool:
-        """Возвращает True, если сейчас ночные часы (запрет отправки)."""
+        """Возвращает True, если сейчас ночные часы в целевой таймзоне (запрет отправки)."""
         if not self.avoid_night:
             return False
-        hour = time.localtime().tm_hour
+        hour = get_current_hour(self.timezone)
         if self.stealth_start > self.stealth_end:
             return hour >= self.stealth_start or hour < self.stealth_end
         return self.stealth_start <= hour < self.stealth_end

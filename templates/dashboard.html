@@ -144,7 +144,7 @@
         </section>
 
         <section id="tab-discovery" class="tab-content" role="tabpanel" aria-labelledby="nav-discovery" tabindex="0">
-            <header class="page-heading"><h1>Поиск чатов</h1><p>Найденные сербские группы и каналы добавляются в config.json.</p></header>
+            <header class="page-heading"><h1>Поиск чатов</h1><p>Найденные сербские группы и каналы сохраняются как кандидаты в data/candidates.json (без добавления в config.json и без автоотправки).</p></header>
             <div class="card">
                 <h2>Поиск по ключевым словам</h2>
                 <div class="fields narrow"><label for="serbianLimit">Лимит на ключевое слово</label><input type="number" id="serbianLimit" value="8" step="1" min="1" max="50"></div>
@@ -166,34 +166,135 @@
             </div>
             <div class="card">
                 <h2>Новая сессия</h2>
-                <div class="inline-form">
-                    <div class="fields"><label for="newSessionName">Имя сессии</label><input type="text" id="newSessionName" placeholder="worker3" aria-describedby="newSessionHint"></div>
-                    <button class="btn btn-primary" type="button"  onclick="createSession(this)"><span class="spinner hidden" aria-hidden="true"></span>Создать сессию</button>
+                <div id="sessionStep1">
+                    <div class="inline-form">
+                        <div class="fields"><label for="newSessionName">Имя сессии</label><input type="text" id="newSessionName" placeholder="worker3" aria-describedby="newSessionHint"></div>
+                        <div class="fields"><label for="newSessionPhone">Телефон</label><input type="tel" id="newSessionPhone" placeholder="+381601234567"></div>
+                        <button class="btn btn-primary" type="button" onclick="createSession(this)"><span class="spinner hidden" aria-hidden="true"></span>Запросить код</button>
+                    </div>
                 </div>
-                <p id="newSessionHint" class="field-hint">Номер телефона и код из Telegram нужно ввести в терминале сервера.</p>
+                <div id="sessionStep2" class="hidden session-verify-step">
+                    <p id="sessionVerifyPrompt" class="field-hint"></p>
+                    <div class="inline-form">
+                        <div class="fields"><label for="newSessionCode">Код из Telegram</label><input type="text" id="newSessionCode" autocomplete="one-time-code" placeholder="12345"></div>
+                        <div class="fields"><label for="newSessionPassword">Пароль 2FA (если включён)</label><input type="password" id="newSessionPassword" autocomplete="off" placeholder="необязательно"></div>
+                        <button class="btn btn-primary" type="button" onclick="verifySessionLogin(this)"><span class="spinner hidden" aria-hidden="true"></span>Подтвердить вход</button>
+                        <button class="btn btn-secondary" type="button" onclick="cancelSessionLogin()">Отмена</button>
+                    </div>
+                </div>
+                <p id="newSessionHint" class="field-hint">Пошаговый вход через Telegram (код → при необходимости 2FA). Альтернатива в терминале: <code>python scripts/login.py &lt;имя&gt; &lt;телефон&gt;</code>.</p>
             </div>
         </section>
 
         <section id="tab-pipeline" class="tab-content" role="tabpanel" aria-labelledby="nav-pipeline" tabindex="0">
-            <header class="page-heading"><h1>Конвейер публикаций</h1><p>Проверка кандидатов, разрешений, заданий и результатов.</p></header>
+            <header class="page-heading"><h1>Конвейер публикаций</h1><p>Кандидаты, реестр согласий, разрешения, кампании, паузы и очередь заданий.</p></header>
             <div class="card pipeline-toolbar">
-                <div class="card-heading"><h2>Управление очередью</h2><div class="actions">
-                    <button class="btn btn-secondary" type="button"  onclick="loadPipeline(this)"><span class="spinner hidden" aria-hidden="true"></span>Обновить</button><button class="btn btn-danger" type="button"  onclick="pipelineHalt()"><span class="spinner hidden" aria-hidden="true"></span>Аварийная остановка</button><button class="btn btn-secondary" type="button"  onclick="pipelineResume()"><span class="spinner hidden" aria-hidden="true"></span>Снять HALT</button>
-                </div></div>
+                <div class="card-heading">
+                    <div class="pipeline-title-row"><h2>Управление очередью</h2><span id="pipelineHaltBadge" class="badge">Проверка…</span></div>
+                    <div class="actions">
+                        <button class="btn btn-secondary" type="button" onclick="loadPipeline(this)"><span class="spinner hidden" aria-hidden="true"></span>Обновить</button>
+                        <button class="btn btn-danger" type="button" onclick="pipelineHalt()"><span class="spinner hidden" aria-hidden="true"></span>Аварийная остановка</button>
+                        <button class="btn btn-secondary" type="button" onclick="pipelineResume()"><span class="spinner hidden" aria-hidden="true"></span>Снять HALT</button>
+                    </div>
+                </div>
+                <p id="pipelineHaltReason" class="field-hint hidden"></p>
             </div>
+
+            <div class="card">
+                <div class="card-heading"><h2>Кампании</h2><button class="btn btn-secondary" type="button" id="campaignCancelEdit" onclick="resetCampaignForm()" hidden>Отмена редактирования</button></div>
+                <form id="campaignForm" class="pipeline-form" onsubmit="submitCampaignForm(event)">
+                    <div class="config-layout">
+                        <div class="fields">
+                            <label for="campTitle">Название кампании</label>
+                            <input type="text" id="campTitle" required placeholder="Анонс услуг в Белграде">
+                            <label for="campText">Текст сообщения</label>
+                            <textarea id="campText" rows="3" placeholder="Текст публикации"></textarea>
+                            <label for="campMedia">Медиафайл из content/ (необязательно)</label>
+                            <input type="text" id="campMedia" placeholder="promo_dogsport.jpg">
+                        </div>
+                        <div class="fields">
+                            <label for="campChatIds">ID чатов (через запятую)</label>
+                            <textarea id="campChatIds" rows="2" required spellcheck="false" placeholder="-100123456789, -100987654321"></textarea>
+                            <label for="campAssignments">Назначения отправителей (chat_id=session, по строке)</label>
+                            <textarea id="campAssignments" rows="3" spellcheck="false" placeholder="-100123456789=worker1"></textarea>
+                            <small class="field-hint">При изменении утверждённой кампании она вернётся на повторное утверждение.</small>
+                        </div>
+                    </div>
+                    <div class="actions card-actions">
+                        <button class="btn btn-primary" type="submit" id="campSubmitBtn"><span class="spinner hidden" aria-hidden="true"></span>Создать кампанию</button>
+                        <div class="inline-form slot-inline">
+                            <label for="queueSlot" class="sr-only">Слот очереди</label>
+                            <input type="text" id="queueSlot" placeholder="Слот (YYYY-MM-DD)" title="Слот для постановки утверждённой кампании в очередь">
+                        </div>
+                    </div>
+                </form>
+                <div id="pipelineCampaigns" class="pipeline-panel pipeline-section-list">Загрузка…</div>
+            </div>
+
             <div class="split-grid">
                 <div class="card"><h2>Кандидаты</h2><div id="pipelineCandidates" class="pipeline-panel">Загрузка…</div></div>
-                <div class="card"><h2>Реестр и разрешения</h2><div id="pipelineRegistry" class="pipeline-panel">Загрузка…</div></div>
+                <div class="card">
+                    <h2>Реестр и разрешения</h2>
+                    <details class="pipeline-details">
+                        <summary>Добавить / обновить аккаунт (согласие владельца)</summary>
+                        <form class="pipeline-form compact-form" onsubmit="submitRegistryAccount(event)">
+                            <div class="fields">
+                                <label for="regSession">Сессия</label>
+                                <input type="text" id="regSession" required placeholder="worker1">
+                                <label for="regOwner">Владелец</label>
+                                <input type="text" id="regOwner" placeholder="Имя владельца">
+                            </div>
+                            <div class="actions">
+                                <label class="form-check inline-check"><input type="checkbox" id="regConsent"> Согласие владельца</label>
+                                <label class="form-check inline-check"><input type="checkbox" id="regActive" checked> Активен</label>
+                                <button class="btn btn-primary" type="submit">Сохранить аккаунт</button>
+                            </div>
+                        </form>
+                    </details>
+                    <details class="pipeline-details">
+                        <summary>Выдать разрешение администратора</summary>
+                        <form class="pipeline-form compact-form" onsubmit="submitPermission(event)">
+                            <div class="form-grid-2">
+                                <div class="fields"><label for="permChatId">Chat ID</label><input type="text" id="permChatId" required placeholder="-100123456789"></div>
+                                <div class="fields"><label for="permSession">Сессия</label><input type="text" id="permSession" required placeholder="worker1"></div>
+                                <div class="fields"><label for="permTopic">Тема</label><input type="text" id="permTopic" placeholder="объявления"></div>
+                                <div class="fields"><label for="permFreq">Частота / сутки</label><input type="number" id="permFreq" min="1" step="1" value="1" required></div>
+                            </div>
+                            <div class="fields"><label for="permConfirm">Подтверждение администратора</label><input type="text" id="permConfirm" placeholder="ссылка / дата подтверждения"></div>
+                            <div class="actions card-actions"><button class="btn btn-primary" type="submit">Выдать разрешение</button></div>
+                        </form>
+                    </details>
+                    <div id="pipelineRegistry" class="pipeline-panel">Загрузка…</div>
+                </div>
+                <div class="card">
+                    <h2>Паузы</h2>
+                    <form class="pipeline-form compact-form" onsubmit="submitPauseForm(event)">
+                        <div class="inline-form">
+                            <div class="fields">
+                                <label for="pauseKind">Тип</label>
+                                <select id="pauseKind">
+                                    <option value="account">account</option>
+                                    <option value="chat">chat</option>
+                                    <option value="campaign">campaign</option>
+                                </select>
+                            </div>
+                            <div class="fields"><label for="pauseKey">Ключ</label><input type="text" id="pauseKey" required placeholder="worker1 / -1001"></div>
+                            <div class="fields narrow"><label for="pauseSeconds">Секунд</label><input type="number" id="pauseSeconds" min="1" step="1" value="600" required></div>
+                            <button class="btn btn-warning" type="submit">Поставить</button>
+                        </div>
+                    </form>
+                    <div id="pipelinePauses" class="pipeline-panel">Загрузка…</div>
+                </div>
                 <div class="card"><h2>Очередь заданий</h2><div id="pipelineQueue" class="pipeline-panel">Загрузка…</div></div>
-                <div class="card"><h2>Журнал результатов</h2><div id="pipelineResults" class="pipeline-panel">Загрузка…</div></div>
             </div>
+            <div class="card"><h2>Журнал результатов</h2><div id="pipelineResults" class="pipeline-panel">Загрузка…</div></div>
         </section>
 
         <section id="tab-logs" class="tab-content" role="tabpanel" aria-labelledby="nav-logs" tabindex="0">
             <header class="page-heading"><h1>Журнал</h1><p>Последние записи из журнала рассылки.</p></header>
             <div class="card">
                 <div class="card-heading"><h2>Записи журнала</h2>
-                    <div class="inline-form"><div class="fields"><label for="logLines">Количество строк</label><input type="number" id="logLines" value="100" step="1" min="10" max="500"></div><button class="btn btn-secondary" type="button"  onclick="loadLogs(this)"><span class="spinner hidden" aria-hidden="true"></span>Обновить журнал</button></div>
+                    <div class="inline-form"><div class="fields"><label for="logLines">Количество строк</label><input type="number" id="logLines" value="100" step="1" min="1" max="1000"></div><button class="btn btn-secondary" type="button"  onclick="loadLogs(this)"><span class="spinner hidden" aria-hidden="true"></span>Обновить журнал</button></div>
                 </div>
                 <div id="logsOutput" class="log-box" tabindex="0" role="region" aria-label="Записи журнала">Загрузка…</div>
             </div>
