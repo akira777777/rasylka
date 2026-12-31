@@ -7,6 +7,10 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from urllib.parse import urlparse
+import hashlib
+import time
+
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError, RPCError, UnauthorizedError, UserAlreadyParticipantError
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -29,15 +33,101 @@ def _get_telethon_api_hash() -> str:
     return (os.getenv("TELETHON_API_HASH") or os.getenv("API_HASH") or "").strip()
 
 
+DEVICE_PROFILES = [
+    {"device_model": "Samsung Galaxy S23", "system_version": "Android 14", "app_version": "10.14.5", "lang_code": "en", "system_lang_code": "en-US"},
+    {"device_model": "iPhone 15 Pro", "system_version": "iOS 17.5", "app_version": "10.14.2", "lang_code": "en", "system_lang_code": "en-US"},
+    {"device_model": "Google Pixel 8", "system_version": "Android 14", "app_version": "10.13.0", "lang_code": "en", "system_lang_code": "en-GB"},
+    {"device_model": "Xiaomi 14", "system_version": "Android 14", "app_version": "10.14.1", "lang_code": "ru", "system_lang_code": "ru-RU"},
+    {"device_model": "iPhone 14", "system_version": "iOS 17.4", "app_version": "10.12.0", "lang_code": "en", "system_lang_code": "en-US"},
+    {"device_model": "MacBook Pro M2", "system_version": "macOS 14.5", "app_version": "10.14.0", "lang_code": "en", "system_lang_code": "en-US"},
+    {"device_model": "OnePlus 12", "system_version": "Android 14", "app_version": "10.14.5", "lang_code": "en", "system_lang_code": "en-US"},
+    {"device_model": "Desktop Windows", "system_version": "Windows 11", "app_version": "5.2.3 x64", "lang_code": "ru", "system_lang_code": "ru-RU"},
+]
+
+
+def get_device_profile(session_name: str, record=None) -> dict:
+    """Возвращает профиль устройства из AccountRecord или детерминированно по имени сессии."""
+    idx = int(hashlib.sha256(session_name.encode("utf-8")).hexdigest(), 16) % len(DEVICE_PROFILES)
+    base = dict(DEVICE_PROFILES[idx])
+    if record is not None:
+        if getattr(record, "device_model", ""):
+            base["device_model"] = record.device_model
+        if getattr(record, "system_version", ""):
+            base["system_version"] = record.system_version
+        if getattr(record, "app_version", ""):
+            base["app_version"] = record.app_version
+        if getattr(record, "lang_code", ""):
+            base["lang_code"] = record.lang_code
+        if getattr(record, "system_lang_code", ""):
+            base["system_lang_code"] = record.system_lang_code
+    return base
+
+
+def parse_proxy(proxy_str: Optional[str]) -> Optional[dict]:
+    """Парсит строку прокси (socks5://user:pass@host:port) в dict для Telethon."""
+    if not proxy_str or not str(proxy_str).strip():
+        return None
+    u = urlparse(str(proxy_str).strip())
+    if not u.hostname or not u.port:
+        return None
+    scheme = (u.scheme or "socks5").lower()
+    proxy_type = "http" if scheme.startswith("http") else "socks5"
+    res = {
+        "proxy_type": proxy_type,
+        "addr": u.hostname,
+        "port": int(u.port),
+        "rdns": True,
+    }
+    if u.username:
+        res["username"] = u.username
+    if u.password:
+        res["password"] = u.password
+    return res
+
+
+async def check_spambot(client, store, session_name: str) -> str:
+    """Проверяет статус аккаунта через @SpamBot и обновляет AccountRecord."""
+    status = "unchecked"
+    note = ""
+    try:
+        await client.send_message("SpamBot", "/start")
+        await asyncio.sleep(1.5)
+        messages = await client.get_messages("SpamBot", limit=1)
+        text = (getattr(messages[0], "message", "") or getattr(messages[0], "text", "") or "") if messages else ""
+        low = text.lower()
+        if any(k in low for k in ("no limits", "good news", "свободен", "ограничений нет", "нет ограничений")):
+            status = "clean"
+            note = "SpamBot: clean"
+        elif text:
+            status = "restricted"
+            note = f"SpamBot: {text[:160]}"
+    except Exception as e:
+        note = f"SpamBot check error: {e}"
+        logger.warning("Ошибка проверки @SpamBot для %s: %s", session_name, e)
+        return status
+
+    acc = store.get_account(session_name)
+    if acc is not None:
+        acc.spambot_status = status
+        acc.spambot_checked_at = time.time()
+        acc.spambot_note = note
+        store.upsert_account(acc)
+        store.log_event("spambot_check", note, account=session_name)
+    return status
+
+
 class TelegramAccount:
     """Один клиентский аккаунт Telegram с сессией и отслеживанием состояния."""
 
-    def __init__(self, session_name: str, session_file: str, name: str = "", daily_limit: int = 30, is_master: bool = False):
+    def __init__(self, session_name: str, session_file: str, name: str = "", daily_limit: int = 30,
+                 is_master: bool = False, proxy: Optional[str] = None, device_profile: Optional[dict] = None):
         self.session_name = session_name
         self.session_file = session_file
         self.name = name or f"Acc {session_name}"
         self.daily_limit = daily_limit
         self.is_master = is_master
+        self.proxy = proxy
+        self.device_profile = device_profile or get_device_profile(session_name)
         self.is_active = True
         self.failure_count = 0
         self.last_error_at: Optional[float] = None
@@ -119,7 +209,18 @@ class TelegramAccount:
             session_id = str(Path(self.session_file).with_suffix(""))
         else:
             session_id = self.session_name
-        self.client = TelegramClient(session_id, api_id, api_hash)
+        proxy_cfg = parse_proxy(self.proxy)
+        profile = self.device_profile or get_device_profile(self.session_name)
+        client_kwargs = {
+            "device_model": profile["device_model"],
+            "system_version": profile["system_version"],
+            "app_version": profile["app_version"],
+            "lang_code": profile.get("lang_code", "en"),
+            "system_lang_code": profile.get("system_lang_code", "en-US"),
+        }
+        if proxy_cfg:
+            client_kwargs["proxy"] = proxy_cfg
+        self.client = TelegramClient(session_id, api_id, api_hash, **client_kwargs)
         self._client_loop = loop
         try:
             await self.client.connect()
@@ -190,7 +291,8 @@ class AccountPool:
         self.logger = logging.getLogger(__name__)
         self._load_state()
 
-    def add_account(self, session_name: str, session_file: str, name: str = "", daily_limit: int = 30, is_master: bool = False):
+    def add_account(self, session_name: str, session_file: str, name: str = "", daily_limit: int = 30,
+                    is_master: bool = False, proxy: Optional[str] = None, device_profile: Optional[dict] = None):
         for acc in self.accounts:
             if acc.session_name == session_name:
                 return
@@ -200,9 +302,36 @@ class AccountPool:
             name=name,
             daily_limit=daily_limit,
             is_master=is_master,
+            proxy=proxy,
+            device_profile=device_profile,
         )
         self.accounts.append(acc)
         self.logger.info("Добавлен аккаунт %s (сессия: %s, master=%s)", name or session_name, session_file, is_master)
+
+    def sync_with_store(self, store) -> None:
+        """Синхронизирует прокси, device_profile и прогрессивный лимит каждого аккаунта со store."""
+        from domain import AccountRecord
+        from guards import effective_account_daily_limit
+
+        for acc in self.accounts:
+            rec = store.get_account(acc.session_name)
+            if rec is None:
+                prof = get_device_profile(acc.session_name)
+                rec = AccountRecord(
+                    session_name=acc.session_name,
+                    device_model=prof["device_model"],
+                    system_version=prof["system_version"],
+                    app_version=prof["app_version"],
+                    lang_code=prof["lang_code"],
+                    system_lang_code=prof["system_lang_code"],
+                    warmup_started_at=time.time(),
+                )
+                store.upsert_account(rec)
+            else:
+                if rec.proxy:
+                    acc.proxy = rec.proxy
+                acc.device_profile = get_device_profile(acc.session_name, rec)
+                acc.daily_limit = effective_account_daily_limit(rec, acc.daily_limit)
 
     def get_available_account(self, exclude_chat_id: Optional[int] = None) -> Optional[TelegramAccount]:
         candidates = [

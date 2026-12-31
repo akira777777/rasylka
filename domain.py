@@ -107,6 +107,17 @@ class AccountRecord:
     spambot_checked_at: Optional[float] = None
     spambot_note: str = ""
     note: str = ""
+    # Сетевая и device-гигиена
+    proxy: Optional[str] = None      # socks5://user:pass@host:port или http://...
+    device_model: str = ""
+    system_version: str = ""
+    app_version: str = ""
+    lang_code: str = "en"
+    system_lang_code: str = "en-US"
+    # Прогрев и охлаждение
+    warmup_started_at: Optional[float] = None
+    daily_limit_override: Optional[int] = None
+    flood_cooldown_until: Optional[float] = None
 
     def to_dict(self) -> dict:
         return asdict(self)

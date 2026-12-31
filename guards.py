@@ -56,6 +56,26 @@ def _is_night_hour(anti_ban: dict, hour: Optional[int] = None) -> bool:
     return start <= h < end
 
 
+def effective_account_daily_limit(account, base_limit: int = 30, now: Optional[float] = None) -> int:
+    """Прогрессивный суточный лимит аккаунта с учётом прогрева и охлаждения после FloodWait."""
+    import time as _time
+    ts = _time.time() if now is None else now
+    limit = account.daily_limit_override if getattr(account, "daily_limit_override", None) else base_limit
+    warmup_at = getattr(account, "warmup_started_at", None)
+    if warmup_at is not None:
+        days = max(0.0, (ts - warmup_at) / 86400.0)
+        if days < 3:
+            limit = min(limit, 3)
+        elif days < 6:
+            limit = min(limit, 7)
+        elif days < 10:
+            limit = min(limit, 15)
+    cooldown_until = getattr(account, "flood_cooldown_until", None)
+    if cooldown_until is not None and cooldown_until > ts:
+        limit = max(1, limit // 2)
+    return max(1, int(limit))
+
+
 def pre_send_check(store: PipelineStore, task: Task, anti_ban: Optional[dict] = None,
                    current_hour: Optional[int] = None) -> GuardResult:
     """Полная повторная проверка задания перед вызовом Telegram."""

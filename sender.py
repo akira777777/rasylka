@@ -140,16 +140,21 @@ async def execute_task(store: PipelineStore, task: Task, client, live: bool = Tr
         raise
     except (FloodWaitError,) + _FLOOD_ERRORS as e:
         seconds = int(getattr(e, "seconds", 0) or 0) or 60
-        store.set_pause("account", task.account_session, seconds)
+        cooldown = int(seconds * 1.5) + 10
+        store.set_pause("account", task.account_session, cooldown)
+        acc = store.get_account(task.account_session)
+        if acc is not None:
+            acc.flood_cooldown_until = time.time() + 86400
+            store.upsert_account(acc)
         task.status = "queued"
-        task.run_after = time.time() + seconds + 5
+        task.run_after = time.time() + cooldown
         task.worker_id = None
         task.last_error = f"FLOOD_WAIT_{seconds}"
         store.update_task(task)
-        store.log_event("flood_wait", f"FLOOD_WAIT_{seconds}", task_id=task.id,
+        store.log_event("flood_wait", f"FLOOD_WAIT_{seconds} (cooldown {cooldown}s)", task_id=task.id,
                         account=task.account_session, chat_id=task.chat_id)
-        logger.warning("FLOOD_WAIT %d сек для аккаунта %s — пауза сохранена в очереди",
-                       seconds, task.account_session)
+        logger.warning("FLOOD_WAIT %d сек для аккаунта %s — пауза %d сек и снижение лимита на 24ч",
+                       seconds, task.account_session, cooldown)
         return SendResult("queued", f"FLOOD_WAIT_{seconds}")
 
     except Exception as e:  # noqa: BLE001 — разбираем типы ниже

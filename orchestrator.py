@@ -537,6 +537,24 @@ class AccountOrchestrator:
         await acc.connect()
         return acc.client
 
+    async def run_protection_cycle(self, store, anti_ban: Optional[dict] = None, check_spambot_flag: bool = False) -> dict:
+        """Синхронизирует защиту аккаунтов пула и запускает цикл прогрева/автоответов."""
+        from warmup_worker import run_warmup_cycle
+
+        account_pool.sync_with_store(store)
+        connected = []
+        for acc in account_pool.accounts:
+            if not acc.is_active:
+                continue
+            try:
+                client = await self._get_client(acc)
+                connected.append((acc.session_name, client))
+            except Exception as e:
+                logger.warning("Не удалось подключить %s для прогрева: %s", acc.session_name, e)
+        if not connected:
+            return {"skipped": "no_connected_accounts"}
+        return await run_warmup_cycle(connected, store, anti_ban=anti_ban, check_spambot_flag=check_spambot_flag)
+
     @staticmethod
     async def _send(client: TelegramClient, chat_id: int, message: str,
                     media_path=None, media_filename=None):
