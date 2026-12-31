@@ -85,6 +85,13 @@ def build_queue(store: PipelineStore, campaign_id: str, slot: str) -> list[Task]
         if not account:
             raise ValueError(f"Для чата {chat_id} не назначен отправитель — заполните assignments")
         key = make_publish_key(campaign.id, int(chat_id), account, slot)
+        active_perms = [
+            p for p in store.list_permissions(chat_id=int(chat_id), account_session=account)
+            if p.status == "active" and not p.is_expired()
+        ]
+        perm = active_perms[0] if active_perms else None
+        topic_id = perm.topic_id if perm is not None else None
+        text_only = bool(perm.text_only) if perm is not None else False
         task = Task(
             campaign_id=campaign.id,
             chat_id=int(chat_id),
@@ -92,7 +99,9 @@ def build_queue(store: PipelineStore, campaign_id: str, slot: str) -> list[Task]
             publish_key=key,
             slot=slot,
             text=campaign.text,
-            media_filename=campaign.media_filename,
+            media_filename=None if text_only else campaign.media_filename,
+            topic_id=topic_id,
+            no_webpage=text_only,
             random_id=make_random_id(key),
             status="queued",
         )

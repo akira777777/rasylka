@@ -202,6 +202,29 @@ async def execute_task(store: PipelineStore, task: Task, client, live: bool = Tr
                             account=task.account_session, chat_id=task.chat_id)
             return SendResult("blocked", task.block_reason)
 
+        err_name = type(e).__name__
+        err_text = str(e)
+
+        if "ALLOW_PAYMENT_REQUIRED" in err_text or "AllowPaymentRequired" in err_name:
+            task.status = "blocked"
+            task.block_reason = f"чат требует оплату звёздами (ALLOW_PAYMENT_REQUIRED): {err_name}"
+            task.worker_id = None
+            store.update_task(task)
+            store.log_event("payment_required", task.block_reason, task_id=task.id,
+                            account=task.account_session, chat_id=task.chat_id)
+            return SendResult("blocked", task.block_reason)
+
+        if "ChatSendPhotosForbidden" in err_name or "CHAT_SEND_PHOTOS_FORBIDDEN" in err_text:
+            task.status = "blocked"
+            task.block_reason = (
+                f"в чате запрещены фото ({err_name}) — включите text_only=True в разрешении"
+            )
+            task.worker_id = None
+            store.update_task(task)
+            store.log_event("media_forbidden", task.block_reason, task_id=task.id,
+                            account=task.account_session, chat_id=task.chat_id)
+            return SendResult("blocked", task.block_reason)
+
         if _PERMISSION_BLOCK_ERRORS and isinstance(e, _PERMISSION_BLOCK_ERRORS):
             task.status = "blocked"
             task.block_reason = f"потеря прав в чате: {type(e).__name__}"
@@ -400,11 +423,20 @@ async def _mtproto_send(client, task: Task) -> Optional[int]:
                     attributes=[DocumentAttributeFilename(file_name=media_path.name)],
                 )
         if media is not None:
-            result = await client(SendMediaRequest(peer=entity, media=media, message=task.text,
-                                                   random_id=task.random_id))
+            send_kwargs = dict(peer=entity, media=media, message=task.text, random_id=task.random_id)
+            if task.topic_id is not None:
+                send_kwargs["reply_to"] = task.topic_id
+            result = await client(SendMediaRequest(**send_kwargs))
         else:
-            result = await client(SendMessageRequest(peer=entity, message=task.text,
-                                                     random_id=task.random_id))
+            send_kwargs = dict(
+                peer=entity,
+                message=task.text,
+                random_id=task.random_id,
+                no_webpage=bool(task.no_webpage),
+            )
+            if task.topic_id is not None:
+                send_kwargs["reply_to"] = task.topic_id
+            result = await client(SendMessageRequest(**send_kwargs))
         # UpdateShortSentMessage возвращает id напрямую без массива updates
         direct_id = getattr(result, "id", None)
         if direct_id is not None:

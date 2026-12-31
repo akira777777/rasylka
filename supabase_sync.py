@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import List, Optional
 
-from domain import AccountRecord
+from domain import AccountRecord, MembershipRecord
 
 
 def _load_dotenv_if_present() -> None:
@@ -161,4 +161,49 @@ class SupabaseAccountSync:
                     remote.spambot_checked_at = local.spambot_checked_at
                     remote.spambot_note = local.spambot_note
             store.upsert_account(remote)
+        return len(rows)
+
+    @staticmethod
+    def _membership_to_row(m: MembershipRecord) -> dict:
+        return {
+            "chat_id": int(m.chat_id),
+            "account_session": m.account_session,
+            "status": m.status,
+            "invite_link": m.invite_link,
+            "source": m.source,
+            "last_checked_at": m.last_checked_at,
+            "last_attempt_at": m.last_attempt_at,
+            "last_error": m.last_error,
+            "attempts": int(m.attempts),
+        }
+
+    def push_memberships(self, store) -> int:
+        """Выгружает матрицу MembershipRecord из PipelineStore в Supabase."""
+        items = store.list_memberships()
+        if not items:
+            return 0
+        self._request(
+            "POST",
+            "/rest/v1/tg_memberships?on_conflict=chat_id,account_session",
+            payload=[self._membership_to_row(m) for m in items],
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+        )
+        return len(items)
+
+    def pull_memberships(self, store, preserve_local_defaults: bool = True) -> int:
+        """Загружает MembershipRecord из Supabase, не затирая локальные needs_human/banned/invite_link."""
+        rows = self._request("GET", "/rest/v1/tg_memberships?select=*")
+        if not isinstance(rows, list):
+            return 0
+        for raw in rows:
+            remote = MembershipRecord.from_dict(raw)
+            local = store.get_membership(remote.chat_id, remote.account_session) if preserve_local_defaults else None
+            if local is not None:
+                if not remote.invite_link and local.invite_link:
+                    remote.invite_link = local.invite_link
+                if local.status in ("needs_human", "banned") and remote.status in ("unknown", "not_member", "pending_invite"):
+                    remote.status = local.status
+                    if not remote.last_error and local.last_error:
+                        remote.last_error = local.last_error
+            store.upsert_membership(remote)
         return len(rows)

@@ -140,6 +140,8 @@ class Permission:
     admin_confirmation: str = ""     # чем подтверждено разрешение администратора
     human_check_status: str = "not_required"  # not_required | pending | verified | unchecked
     valid_until: Optional[float] = None  # срок разрешения (если зафиксирован)
+    topic_id: Optional[int] = None       # ID темы форума (если публикация в топик)
+    text_only: bool = False              # отправлять без медиа и превью ссылок
     status: str = "active"
     granted_by: str = "operator"
     granted_at: float = field(default_factory=_now)
@@ -209,6 +211,8 @@ class Task:
     slot: str                        # слот публикации (например, дата по плану)
     text: str = ""
     media_filename: Optional[str] = None  # изображение из content/ (если есть)
+    topic_id: Optional[int] = None        # ID темы форума (reply_to)
+    no_webpage: bool = False              # отключить превью ссылок
     random_id: int = 0               # сохраняется ДО вызова MTProto
     status: str = "queued"
     run_after: float = 0.0           # не отправлять раньше этого времени (FLOOD_WAIT и т.п.)
@@ -229,5 +233,37 @@ class Task:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Task":
+        fields = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in d.items() if k in fields})
+
+
+MEMBERSHIP_STATUSES = (
+    "unknown",
+    "member",
+    "not_member",
+    "pending_invite",
+    "needs_human",
+    "privacy_blocked",
+    "banned",
+)
+
+
+@dataclass
+class MembershipRecord:
+    chat_id: int
+    account_session: str
+    status: str = "unknown"
+    invite_link: Optional[str] = None
+    source: str = "check"
+    last_checked_at: Optional[float] = None
+    last_attempt_at: Optional[float] = None
+    last_error: str = ""
+    attempts: int = 0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "MembershipRecord":
         fields = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in d.items() if k in fields})

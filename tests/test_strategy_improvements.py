@@ -104,3 +104,18 @@ def test_execute_task_blocks_payment_required_and_photos_forbidden(tmp_path):
     assert "ALLOW_PAYMENT_REQUIRED" in r1.reason
     assert r2.status == "blocked"
     assert "text_only=True" in r2.reason
+
+
+def test_permission_and_task_backward_compat_defaults():
+    p = Permission.from_dict({"chat_id": -1001, "account_session": "w"})
+    assert p.topic_id is None
+    assert p.text_only is False
+    t = Task.from_dict({
+        "campaign_id": "c",
+        "chat_id": -1001,
+        "account_session": "w",
+        "publish_key": "k",
+        "slot": "s",
+    })
+    assert t.topic_id is None
+    assert t.no_webpage is False
